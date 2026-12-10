@@ -17,7 +17,7 @@ import {
   finalizeSession,
 } from '../ir.mjs';
 import { provenanceFromObject, applyProvenanceToIR, readSidecarProvenance } from '../provenance.mjs';
-import { cmpPath } from '../util.mjs';
+import { cmpPath, isDeviceMetaKey, stripDeviceMeta } from '../util.mjs';
 import { outputText, compactionInjectionKind, compactionSummaryText } from '../text.mjs';
 import { normalizeTitle, previewTitle } from '../titles.mjs';
 import { roleRoots } from '../roots.mjs';
@@ -34,6 +34,7 @@ import { assembleTurns,
   tableExists,
   inTimeRange,
   parseArgs, pushAssistantItem } from './base.mjs';
+import { workbuddyIrMode } from '../modes.mjs';
 
 
 function projectsDir(ctx, variant) {
@@ -91,9 +92,13 @@ function dbIndex(ctx, variant) {
   try {
     if (!tableExists(db, 'sessions')) return map;
     const have = new Set(tableColumns(db, 'sessions'));
-    const cols = ['id', 'cwd', 'user_id', 'deleted_at', 'title', 'custom_title'].filter((c) => have.has(c));
+    const cols = ['id', 'cwd', 'user_id', 'deleted_at', 'title', 'custom_title', 'transport', 'mode', 'source_mode', 'expert_id'].filter((c) => have.has(c));
     if (!cols.includes('id')) return map;
     for (const r of db.prepare(`SELECT ${cols.join(',')} FROM sessions`).all()) {
+      const rawDel = r.deleted_at != null ? Number(r.deleted_at) : null;
+      // 宿主列表谓词：deleted_at IS NULL OR deleted_at < 0 为未删除（-1 是常见活性哨兵），非负才算删除
+      const deleted = rawDel != null && Number.isFinite(rawDel) && rawDel >= 0;
+      const transport = r.transport != null && String(r.transport).trim() ? String(r.transport).trim() : null;
       map.set(String(r.id), {
         // 宿主的标题裁决（真机取证 app.asar /main/database-factory.js 的 extractSessionInfoFromJsonl
         // 与 /main/conversations.js 的 resolveConversationTitle）：
@@ -107,7 +112,12 @@ function dbIndex(ctx, variant) {
         title: normalizeTitle(r.title),
         cwd: r.cwd ? String(r.cwd) : '',
         userId: r.user_id ? String(r.user_id) : null,
-        deletedAt: r.deleted_at ? Number(r.deleted_at) : 0,
+        transport,
+        mode: r.mode != null && String(r.mode).trim() ? String(r.mode).trim() : null,
+        sourceMode: r.source_mode != null && String(r.source_mode).trim() ? String(r.source_mode).trim() : null,
+        expertId: r.expert_id != null && String(r.expert_id).trim() ? String(r.expert_id).trim() : null,
+        deleted,
+        deletedAt: deleted ? rawDel : 0,
       });
     }
   } catch {
@@ -160,8 +170,15 @@ function consumeMeta(ev, acc) {
   if (ev.type === 'session-meta') {
     const prov = provenanceFromObject(ev.meta && ev.meta['session-sync']);
     if (prov) acc.provenance = prov;
+    const cb = ev.meta?.['codebuddy.ai'];
+    if (cb && typeof cb === 'object') {
+      if (typeof cb.sourceMode === 'string' && cb.sourceMode.trim() && !acc.wbSourceMode) acc.wbSourceMode = cb.sourceMode.trim();
+      if (typeof cb.welcomeMode === 'string' && cb.welcomeMode.trim() && !acc.wbWelcomeMode) acc.wbWelcomeMode = cb.welcomeMode.trim();
+    }
     if (ev.meta && typeof ev.meta === 'object') {
-      for (const [k, v] of Object.entries(ev.meta)) if (!k.includes('session-sync')) acc.meta[k] = v;
+      for (const [k, v] of Object.entries(ev.meta)) {
+        if (!k.includes('session-sync') && !isDeviceMetaKey(k)) acc.meta[k] = stripDeviceMeta(v);
+      }
     }
   }
 }
@@ -238,10 +255,13 @@ export function createWorkbuddyReader({ variant }) {
       const displayNames = workspaceDisplayNames(ctx, variant);
       const out = [];
       for (const [id, file] of indexSessions(dir)) {
+        const row = rows.get(id);
+        // 仅支持本地会话（transport = 'local'）；云端会话（如 'cloud'）不进入本地同步清单
+        if (row?.transport && row.transport !== 'local') continue;
         // list 优化：
         //  - 只采样头部（首条用户消息/标题/cwd/model 通常都在开头）
         //  - updatedAt 用文件 mtime（比解析尾部更准也更快，排序用途足够）
-        const acc = { createdAt: 0, updatedAt: 0, cwd: '', title: '', customTitle: '', model: null, meta: {}, provenance: null };
+        const acc = { createdAt: 0, updatedAt: 0, cwd: '', title: '', customTitle: '', model: null, wbSourceMode: null, wbWelcomeMode: null, meta: {}, provenance: null };
         let userMsgs = 0;
         let preview = '';
         for (const ev of listEvents(file)) {
@@ -265,7 +285,6 @@ export function createWorkbuddyReader({ variant }) {
             if (!preview) preview = text;
           }
         }
-        const row = rows.get(id);
         const cwd = acc.cwd || row?.cwd || '';
         out.push({
           id,
@@ -281,10 +300,11 @@ export function createWorkbuddyReader({ variant }) {
           turns: userMsgs,
           turnsApprox: false,
           model: acc.model,
+          mode: workbuddyIrMode({ mode: row?.mode, sourceMode: row?.sourceMode ?? acc.wbSourceMode, welcomeMode: acc.wbWelcomeMode }),
           provenance: acc.provenance,
           sourcePath: file,
           account: row?.userId ? { variant, id: row.userId } : null,
-          archived: !!row?.deletedAt,
+          archived: !!row?.deleted,
         });
       }
       return out.filter((s) => inTimeRange(s, opts));
@@ -296,11 +316,15 @@ export function createWorkbuddyReader({ variant }) {
       if (!file) return null;
 
       const lines = parseJsonl(fs.readFileSync(file, 'utf8'));
-      const acc = { createdAt: 0, updatedAt: 0, cwd: '', title: '', customTitle: '', model: null, meta: {}, provenance: null };
-      for (const ev of lines) consumeMeta(ev, acc);
       const row = dbIndex(ctx, variant).get(String(id));
+      if (row?.transport && row.transport !== 'local') return null;
+      const acc = { createdAt: 0, updatedAt: 0, cwd: '', title: '', customTitle: '', model: null, wbSourceMode: null, wbWelcomeMode: null, meta: {}, provenance: null };
+      for (const ev of lines) consumeMeta(ev, acc);
 
       const turns = assembleTurns(replayEntries(lines));
+      const wbMode = row?.mode ?? null;
+      const wbSourceMode = row?.sourceMode ?? acc.wbSourceMode ?? null;
+      const wbExpertId = row?.expertId ?? null;
       const session = makeSession({
         id: String(id),
         variant,
@@ -310,9 +334,16 @@ export function createWorkbuddyReader({ variant }) {
         createdAt: acc.createdAt,
         updatedAt: acc.updatedAt,
         model: acc.model,
+        mode: workbuddyIrMode({ mode: wbMode, sourceMode: wbSourceMode, welcomeMode: acc.wbWelcomeMode }),
         account: row?.userId ? { variant, id: row.userId } : null,
         turns,
-        meta: { sourcePath: file, ...acc.meta },
+        meta: {
+          sourcePath: file,
+          ...acc.meta,
+          ...(wbMode ? { workbuddyMode: wbMode } : {}),
+          ...(wbSourceMode ? { workbuddySourceMode: wbSourceMode } : {}),
+          ...(wbExpertId ? { workbuddyExpertId: wbExpertId } : {}),
+        },
       });
       applyProvenanceToIR(session, acc.provenance || readSidecarProvenance(file));
       return finalizeSession(session);

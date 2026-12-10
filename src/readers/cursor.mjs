@@ -11,6 +11,7 @@ import { openDb, safeJson, tableExists, tableColumns, tableHasColumn, inTimeRang
 
 import { isDir, isFile } from '../util.mjs';
 import { candidateRoots, roleRoots } from '../roots.mjs';
+import { normalizeMode } from '../modes.mjs';
 
 function paths(ctx) {
   // 按 role 分辨三种语义，不再靠路径后缀（搬目录/改名后后缀匹配会失效）
@@ -115,6 +116,7 @@ function parseComposer(id, raw) {
     createdAt: Number(obj.createdAt) || 0,
     updatedAt: Number(obj.lastUpdatedAt) || Number(obj.createdAt) || 0,
     model: null,
+    mode: normalizeMode(obj.forceMode),
     turns,
     meta: { forceMode: obj.forceMode ?? null, status: obj.status ?? null, generation: 'state.vscdb' },
   });
@@ -150,6 +152,7 @@ function readNewGenChat(storeFile) {
             variant: 'cursor',
             title: deriveTitle(obj.name, turns),
             createdAt: Number(obj.createdAt) || 0,
+            mode: normalizeMode(obj.forceMode),
             turns,
             meta: { generation: 'store.db', sourcePath: storeFile },
           });
@@ -213,6 +216,7 @@ export const cursorReader = {
               createdAt: Number(obj.createdAt) || 0,
               updatedAt: Number(obj.lastUpdatedAt) || Number(obj.createdAt) || 0,
               turns: conv.filter((b) => b?.type === 1).length,
+              mode: normalizeMode(obj.forceMode),
               provenance: provenanceFromObject(obj['session-sync']) || null,
               sourcePath: p.globalDb,
             });
@@ -233,6 +237,7 @@ export const cursorReader = {
           createdAt: s.createdAt,
           updatedAt: s.updatedAt,
           turns: s.turns.filter((t) => t.role === 'user').length,
+          ...(s.mode ? { mode: s.mode } : {}),
           provenance: s.origin ? { origin: s.origin, chain: s.chain } : null,
           sourcePath: store,
         });

@@ -7,6 +7,7 @@ import { openDb, safeJson, tableExists, tableHasColumn, existingFiles, assembleT
 
 import { isFile } from '../util.mjs';
 import { roleRoots } from '../roots.mjs';
+import { normalizeMode } from '../modes.mjs';
 
 // 宿主用 project_id='global' 标「无项目会话」（mimo 实测 16/16 与桶目录一致）；分类只在这里判一次
 const scopeOfProject = (row) => (row?.project_id === GLOBAL_PROJECT ? 'none' : null);
@@ -91,9 +92,17 @@ export function classicListFromDb(db, { variant, provenanceSlot = 'permission', 
   }
 
   const counts = new Map();
+  const modes = new Map();
   try {
     for (const r of db.prepare("SELECT session_id, COUNT(*) AS c FROM message WHERE json_extract(data,'$.role') = 'user' GROUP BY session_id").all()) {
       counts.set(r.session_id, r.c);
+    }
+    for (const r of db.prepare("SELECT session_id, json_extract(data,'$.mode') AS m, json_extract(data,'$.agent') AS a FROM message ORDER BY time_created DESC, id DESC").all()) {
+      if (modes.has(r.session_id)) continue;
+      const rawMode = typeof r.m === 'string' && r.m.trim() ? r.m.trim() : null;
+      const rawAgent = typeof r.a === 'string' && r.a.trim() && r.a.trim() !== 'zcode-agent' ? r.a.trim() : null;
+      const norm = normalizeMode(rawMode ?? rawAgent);
+      if (norm) modes.set(r.session_id, norm);
     }
   } catch {
     /* ignore */
@@ -112,6 +121,7 @@ export function classicListFromDb(db, { variant, provenanceSlot = 'permission', 
       createdAt: Number(row.time_created) || 0,
       updatedAt: Number(row.time_updated) || 0,
       turns: counts.get(row.id) ?? 0,
+      mode: modes.get(row.id) ?? null,
       provenance: readProvenance(db, variant, row, provenanceSlot),
       source: 'db',
       sourcePath: file ?? null,
@@ -150,12 +160,16 @@ export function classicReadFromDb(db, id, { variant, provenanceSlot = 'permissio
 
   const entries = [];
   let model = null;
+  let msgMode = null;
+  let msgAgent = null;
   for (const m of msgs) {
     const d = safeJson(m.data, {});
     const role = d?.role === 'user' ? 'user' : d?.role === 'assistant' ? 'assistant' : null;
     if (!role) continue;
     const ts = Number(d?.time?.created) || Number(m.time_created) || 0;
     if (d?.model?.modelID) model = d.model.modelID;
+    if (typeof d?.mode === 'string' && d.mode.trim()) msgMode = d.mode.trim();
+    if (typeof d?.agent === 'string' && d.agent.trim() && d.agent.trim() !== 'zcode-agent') msgAgent = d.agent.trim();
     const items = [];
     for (const p of partsByMsg.get(m.id) || []) {
       items.push(...partItems(p, role, Number(p.time_created) || ts));
@@ -177,12 +191,14 @@ export function classicReadFromDb(db, id, { variant, provenanceSlot = 'permissio
     createdAt: Number(row.time_created) || 0,
     updatedAt: Number(row.time_updated) || 0,
     model,
+    mode: normalizeMode(msgMode ?? msgAgent),
     scope: scopeOfProject(row),
     turns,
     meta: {
       sourcePath: file ?? null,
       parentId: row.parent_id ?? null,
       version: row.version ?? null,
+      ...(msgAgent ? { agent: msgAgent } : {}),
       archived: row.time_archived != null && row.time_archived !== '' ? true : false,
     },
   });

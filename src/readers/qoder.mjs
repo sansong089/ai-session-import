@@ -16,12 +16,13 @@ import path from 'node:path';
 import { VARIANTS } from '../hosts.mjs';
 import { makeSession, messageItem, reasoningItem, toolCallItem, toolResultItem, noteItem, metaItem, finalizeSession } from '../ir.mjs';
 import { provenanceFromObject, applyProvenanceToIR, readSidecarProvenance } from '../provenance.mjs';
-import { openDb, safeJson, tableExists, firstExisting, contentHashOf, assembleTurns, deriveTitle, walkFiles, listEvents, claudeUserTurnText, parseJsonl, fileMtime, stripSystemInjections, adoptSiblingIdentity, inTimeRange } from './base.mjs';
+import { openDb, safeJson, tableExists, tableColumns, firstExisting, contentHashOf, assembleTurns, deriveTitle, walkFiles, listEvents, claudeUserTurnText, parseJsonl, fileMtime, stripSystemInjections, adoptSiblingIdentity, inTimeRange } from './base.mjs';
 
 import { isFile } from '../util.mjs';
 import { candidateRoots } from '../roots.mjs';
 import { claudeLikeConsumeMeta, claudeLikeReplayEntries } from './claude.mjs';
 import { previewTitle } from '../titles.mjs';
+import { normalizeMode } from '../modes.mjs';
 
 
 function localDb(ctx, variant) {
@@ -106,6 +107,7 @@ function registryList(ctx, variant, opts = {}) {
       // side chat（owner_session_id 有值）宿主主列表不列，与 subagent 同口径处理
       if (!opts.includeSubagents && row.owner_session_id) continue; // side chat 宿主主列表不列，与 subagent 同口径
       if (row.deleted_at) continue;
+      if (!isLocalExecutionKind(row.execution_kind)) continue;
       out.push({
         id: String(row.session_id),
         variant,
@@ -115,6 +117,7 @@ function registryList(ctx, variant, opts = {}) {
         updatedAt: Number(row.updated_at) || 0,
         turns: counts.get(row.session_id) ?? 0,
         model: row.model ?? null,
+        mode: normalizeMode(row.product_mode),
         provenance: registryProvenance(row),
         archived: !!row.archived,
         scope: row.workspace_id ? 'project' : undefined,
@@ -225,13 +228,35 @@ function dbSibling(ctx, variant, id) {
 }
 
 
+function isLocalExecutionKind(kind) {
+  const k = String(kind ?? '').trim();
+  return !k || k === 'local' || k === 'worktree';
+}
+
+function registryIsNonLocal(file, id) {
+  if (!file) return false;
+  try {
+    const db = openDb(file);
+    try {
+      if (!tableExists(db, 'chat_sessions')) return false;
+      if (!tableColumns(db, 'chat_sessions').includes('execution_kind')) return false;
+      const row = db.prepare('SELECT execution_kind FROM chat_sessions WHERE session_id = ?').get(String(id));
+      return !!row && !isLocalExecutionKind(row.execution_kind);
+    } finally {
+      db.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
 // 注册表投影 → IR 会话（宿主自己创建的桌面会话没有 CLI jsonl，正文只能从这一路读）
 function registryRead(ctx, variant, id, file) {
   const db = openDb(file);
   try {
     if (!tableExists(db, 'chat_sessions')) return null;
     const row = db.prepare('SELECT * FROM chat_sessions WHERE session_id = ?').get(id);
-    if (!row) return null;
+    if (!row || !isLocalExecutionKind(row.execution_kind)) return null;
     const entries = [];
     if (tableExists(db, 'chat_session_messages')) {
       const msgs = db.prepare('SELECT * FROM chat_session_messages WHERE session_id = ? ORDER BY sequence').all(id);
@@ -256,6 +281,7 @@ function registryRead(ctx, variant, id, file) {
       createdAt: Number(row.created_at) || 0,
       updatedAt: Number(row.updated_at) || 0,
       model: row.model ?? null,
+      mode: normalizeMode(row.product_mode),
       turns,
       meta: { sourcePath: file, source: 'registry', sessionKind: row.session_kind ?? null, productMode: row.product_mode ?? null, workspaceId: row.workspace_id ?? null },
     });
@@ -289,13 +315,19 @@ function registryMeta(ctx, variant) {
           /* 老库没有 name 列 */
         }
       }
+      const cols = tableColumns(db, 'chat_sessions');
+      const hasEk = cols.includes('execution_kind');
+      const hasPm = cols.includes('product_mode');
       const out = new Map();
-      for (const r of db.prepare('SELECT session_id, title, workspace_id FROM chat_sessions').all()) {
+      const extraCols = `${hasEk ? ', execution_kind' : ''}${hasPm ? ', product_mode' : ''}`;
+      for (const r of db.prepare(`SELECT session_id, title, workspace_id${extraCols} FROM chat_sessions`).all()) {
         const wsid = r.workspace_id ? String(r.workspace_id) : '';
         out.set(String(r.session_id), {
           title: String(r.title ?? '').trim(),
           workspaceId: wsid || null,
           projectName: wsid ? names.get(wsid) ?? '' : '',
+          nonLocal: hasEk ? !isLocalExecutionKind(r.execution_kind) : false,
+          productMode: hasPm && r.product_mode ? String(r.product_mode).trim() : null,
         });
       }
       return out;
@@ -307,18 +339,22 @@ function registryMeta(ctx, variant) {
   }
 }
 
-// 单条会话的宿主标题（桌面注册表 chat_sessions.title = 侧栏显示的名字）
-function registryTitle(ctx, variant, id) {
+// 单条会话的宿主元信息（标题与 product_mode，均在桌面注册表 chat_sessions）
+function registrySessionInfo(ctx, variant, id) {
   const hit = firstExisting(candidateRoots(variant, ctx).filter((x) => x.kind === 'file' && x.role === 'registry'));
-  if (!hit) return '';
+  if (!hit) return { title: '', productMode: null };
   try {
     const db = openDb(hit.path);
     try {
-      if (!tableExists(db, 'chat_sessions')) return '';
-      const row = db.prepare('SELECT title FROM chat_sessions WHERE session_id = ?').get(String(id));
-      return String(row?.title ?? '').trim();
+      if (!tableExists(db, 'chat_sessions')) return { title: '', productMode: null };
+      const hasPm = tableColumns(db, 'chat_sessions').includes('product_mode');
+      const row = db.prepare(`SELECT title${hasPm ? ', product_mode' : ''} FROM chat_sessions WHERE session_id = ?`).get(String(id));
+      return {
+        title: String(row?.title ?? '').trim(),
+        productMode: hasPm && row?.product_mode ? String(row.product_mode).trim() : null,
+      };
     } finally { db.close(); }
-  } catch { return ''; }
+  } catch { return { title: '', productMode: null }; }
 }
 
 function cliList(ctx, variant) {
@@ -326,8 +362,9 @@ function cliList(ctx, variant) {
   // 桌面向导的标题/项目名就是侧栏显示值：优先用它，jsonl 推导的标题只在没有宿主标题时兜底
   const hostMeta = registryMeta(ctx, variant);
   for (const [id, file] of indexCli(ctx, variant)) {
-    const { acc, userMsgs, preview } = cliMetaOf(file);
     const meta = hostMeta.get(String(id));
+    if (meta?.nonLocal) continue;
+    const { acc, userMsgs, preview } = cliMetaOf(file);
     out.push({
       id,
       variant,
@@ -342,6 +379,7 @@ function cliList(ctx, variant) {
       turns: userMsgs,
       turnsApprox: false,
       model: acc.model,
+      mode: normalizeMode(meta?.productMode),
       provenance: acc.provenance,
       source: 'cli-jsonl',
       sourcePath: file,
@@ -355,16 +393,18 @@ function cliRead(ctx, variant, id, file) {
   const acc = newCliAcc();
   for (const ev of lines) cliConsume(ev, acc);
   const turns = assembleTurns(claudeLikeReplayEntries(lines));
+  const regInfo = registrySessionInfo(ctx, variant, id);
   const session = makeSession({
     id: String(id),
     variant,
-    title: deriveTitle(registryTitle(ctx, variant, id) || acc.title, turns),
+    title: deriveTitle(regInfo.title || acc.title, turns),
     cwd: acc.cwd,
     createdAt: acc.createdAt,
     updatedAt: acc.updatedAt,
     model: acc.model,
+    mode: normalizeMode(regInfo.productMode),
     turns,
-    meta: { sourcePath: file, source: 'cli-jsonl', workspaceDirectories: acc.workspaceDirectories },
+    meta: { sourcePath: file, source: 'cli-jsonl', productMode: regInfo.productMode, workspaceDirectories: acc.workspaceDirectories },
   });
   applyProvenanceToIR(session, acc.provenance || readSidecarProvenance(file));
   return finalizeSession(session);
@@ -419,6 +459,7 @@ export function createQoderReader({ variant }) {
                 createdAt: Number(row.gmt_create) || 0,
                 updatedAt: Number(row.gmt_modified) || 0,
                 turns: counts.get(row.session_id) ?? 0,
+                mode: normalizeMode(row.mode),
                 provenance: provenanceOf(row),
                 degraded: 'encrypted-content',
                 source: 'local-db',
@@ -440,6 +481,8 @@ export function createQoderReader({ variant }) {
     read(ctx, id) {
       const cliFile = indexCli(ctx, variant).get(String(id));
       const regFile = registryDb(ctx, variant);
+      // 仅支持本地会话：注册表显式标为远端/云端时，不回退 CLI 或密文库
+      if (regFile && registryIsNonLocal(regFile, id)) return null;
       // 正文优先级：CLI 明文 jsonl > 注册表投影 > 旧密文库（必须与 list 的 rank 一致）
       if (cliFile) return adoptSiblingIdentity(cliRead(ctx, variant, id, cliFile), [registrySibling(regFile, id), dbSibling(ctx, variant, id)]);
       if (regFile) { const viaReg = registryRead(ctx, variant, id, regFile); if (viaReg) return viaReg; }
@@ -485,6 +528,7 @@ export function createQoderReader({ variant }) {
           createdAt: Number(row.gmt_create) || 0,
           updatedAt: Number(row.gmt_modified) || 0,
           model: safeJson(row.preferred_model_info, null)?.preferred_model ?? null,
+          mode: normalizeMode(row.mode),
           account: accountOf(row, variant),
           turns,
           meta: { sourcePath: file, sessionType: row.session_type ?? null, mode: row.mode ?? null, degraded: 'encrypted-content' },

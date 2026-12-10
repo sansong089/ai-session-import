@@ -204,11 +204,17 @@ export function backupDirOf(ctx, variant) {
  * 改归属列这类「没有文件可以备份」的写入，把改动前的原值快照到宿主扫描根之外。
  * 切账号动的是宿主原生行的可能性最高，出问题时凭这份快照能逐条还原。
  */
-export function writePreImage(ctx, variant, payload) {
+export function writePreImage(ctx, variant, payload, opts = {}) {
   const dir = backupDirOf(ctx, variant);
   ensureDir(dir);
-  const file = path.join(dir, `switch-${Date.now()}-${process.pid}.json`);
-  // 原子写：这份快照是切账号前唯一的原值，写一半等于「以为备份了其实没有」
+  const rawPrefix = String(opts?.prefix ?? 'switch').replace(/[^a-zA-Z0-9_-]/g, '');
+  const prefix = rawPrefix || 'switch';
+  const stamp = `${prefix}-${Date.now()}-${process.pid}`;
+  let file = path.join(dir, `${stamp}.json`);
+  for (let i = 1; fs.existsSync(file); i += 1) {
+    file = path.join(dir, `${stamp}-${i}.json`);
+  }
+  // 原子写：这份快照是切归属/挂载前唯一的原值，写一半等于「以为备份了其实没有」
   writeFileAtomic(file, `${JSON.stringify({ tool: 'session-sync', at: new Date().toISOString(), variant, ...payload }, null, 2)}\n`);
   return file;
 }

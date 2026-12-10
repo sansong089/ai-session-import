@@ -127,6 +127,7 @@ ai-session-import export --to <目录>
     "createdAt": 1789900000000,
     "updatedAt": 1789950000000,
     "model": "gpt-5-codex",
+    "mode": "build",
     "turns": [],
     "meta": {
       "agent": "build",
@@ -138,9 +139,9 @@ ai-session-import export --to <目录>
 
 ### 3.4 隐私裁剪与项目信息存储规则
 
-1. **剥离账号信息与机内绝对路径**：
-   - 导出文件**不写入任何源账号信息**（完全剥离 `session.account` 及 `source.account`），保护隐私并防止跨命名空间污染；导入时仍按既有规则取目标宿主当前登录账号或 `--account`。
-   - `session.meta` 剥离机内存储路径及诊断字段（`sourcePath`、`messagesPath`、`historyRoot`、`historyError`），保留可移植元数据（`agent`、`modelRef`、`git`、`hasGit`、`gitBranch`、`additionalDirectories`、`compactions`、`subagent`、`forceMode`、`status`、`provider` 等）。
+1. **剥离账号信息、本机设备标识与机内绝对路径**：
+   - 导出文件**不写入任何源账号信息与设备标识**（完全剥离 `session.account`、`source.account`，以及 `meta` 中的 `device_id`、`deviceId`、`initiator_peer_device_id`），保护隐私并防止跨命名空间污染；导入时仍按既有规则取目标宿主当前登录账号、`--account` 与目标宿主自身设备配置。
+   - `session.meta` 剥离机内存储路径及诊断字段（`sourcePath`、`messagesPath`、`historyRoot`、`historyError`），保留可移植元数据（`agent`、`modelRef`、`git`、`hasGit`、`gitBranch`、`additionalDirectories`、`compactions`、`subagent`、`forceMode`、`status`、`provider` 等）；标准可移植字段 `session.mode` 随 `session` 一并无损保存。
 2. **原始项目信息（四层存储，不按项目分目录）**：
    - **原始路径 `session.cwd`**：原样保存源工作区路径（不以路径建子目录，避免撞 Windows 路径上限、非法字符及迁移后分裂文件）。
    - **显示项目名 `session.projectName`**：导出时从 `listSessions` 摘要带出宿主项目名协议中的名称，保证跨机 `list --from-dir` 展示一致。

@@ -19,6 +19,7 @@ import { ensureDir, isFile } from '../util.mjs';
 import { candidateRoots, writeRootOf, roleRoots } from '../roots.mjs';
 import { makeTitleSyncer } from './title-slots.mjs';
 import { fitTitleFor, TITLE_MAX } from '../titles.mjs';
+import { targetModeFor } from '../modes.mjs';
 
 function tasksRoots(ctx, variant = 'cline') {
   // 只认任务目录形态（显式 tasks role）；data/sessions 是另一种（三代）落点，不能当写入根
@@ -288,7 +289,7 @@ function upsertKiloHistory(taskDir, ctx, variant, session, targetId, { keepTitle
       totalCost: 0,
       size: JSON.stringify(session.turns ?? []).length,
       workspace: String(session.cwd ?? ''),
-      mode: 'code',
+      mode: targetModeFor(variant, session),
       toolProtocol: 'native',
       apiConfigName: 'default',
       cacheWrites: 0,
@@ -418,8 +419,10 @@ export function createClineFamilyWriter({ variant }) {
         if (it.kind === 'tool_call' && it.input?.path) files.add(it.input.path);
       }
     }
+    const mappedMode = targetModeFor(variant, session);
     writeJsonFilePretty(metaFile, {
       ...prevMeta,
+      ...(mappedMode ? { mode: mappedMode } : {}),
       files_in_context: [...files].map((p) => ({ path: p, record_state: 'active', record_source: 'read_tool' })),
       ...(provenance ? { 'session-sync': provenance } : {}),
     });

@@ -68,6 +68,16 @@ ai-session-import accounts [--into <变体,...|auto>] [--json]
 
 ---
 
+## providers
+
+```
+ai-session-import providers [--into <变体,...|auto>] [--json]
+```
+
+**只读**。逐变体输出 Provider / Runtime 分桶模型（`partition` / `fixed` / `none`）、当前配置激活的 provider（Codex 读 `<CODEX_HOME>/config.toml` 的 `model_provider`）以及库内各 provider 会话计数，是 `switch-provider` 的前置命令。
+
+---
+
 ## list
 
 ```
@@ -151,7 +161,7 @@ ai-session-import status [--from <变体,...> | --from-dir <目录> [--origin <�
 ```
 ai-session-import import [--from <变体,...> | --from-dir <目录> [--origin <变体,...>]] [--into <变体,...>]
                     [--since/--until/--project/--limit/--id]
-                    [--cwd <目录>] [--account <id>] [--placement auto|project|bucket|cwd]
+                    [--cwd <目录>] [--account <id>] [--ide <CodeBuddyIDE|VSCode>] [--provider <id>] [--placement auto|project|bucket|cwd]
                     [--include-subagents] [--include-empty]
                     [--apply | --dry-run] [--force]
                     [--lock-timeout <ms>] [--no-lock] [--json]
@@ -179,6 +189,8 @@ ai-session-import import [--from <变体,...> | --from-dir <目录> [--origin <�
 「待用户指定目录」；补上 `--cwd` 再跑同一条就落地。不做交互式追问（`--json` 与管道场景必须无副作用）。
 
 `--account <id>` 决定写侧归属（workbuddy 落 `sessions.user_id`、codex 落 `creator_user_id` + `creator_account_id`）；
+`--ide <CodeBuddyIDE|VSCode>` 在目标为 `codebuddy-ide` 且本机同时装了 CodeBuddy IDE 与 VS Code 插件时限定写入哪一层（只新建/匹配该 IDE 层的 history 目录，不跨层混写）。
+`--provider <id>` 在目标为 `codex` 时显式指定新写会话的 `model_provider`（如 `openai` / `custom`）；省略时按 `<CODEX_HOME>/config.toml` 的 `model_provider` 取值（未建该文件时兜底 `'custom'`）。
 **源会话自带的那一行账号绝不会被带过来** —— 它是「来源宿主那一侧」的归属，跨 agent 时甚至属于另一个
 命名空间（codex 的 `user-xxxx`、workbuddy 的 uuid、qoder 上一代库的 `user_id`），而各家列表谓词都是
 「归属 = 自己这个账号」，挂上去等于写进没人能看见的桶里且不报错。所以省略 `--account` 时取
@@ -272,7 +284,7 @@ ai-session-import switch-account --into <变体> --id <会话id,...> --account <
 | 变体 | 分区形态 | 写入动作 | 补 project |
 | --- | --- | --- | --- |
 | `codebuddy-ide` | 目录 `Data/<user>/<ide>/<uid>/` | **搬** `history/<md5>/<convId>/`（正文 + `check-point`/`file-tree`/`plan-task` 同坐标平行目录），源侧清空；双向改工作区 `index.json`（索引，不是正文） | **要**：目标账号没这个项目时按导入同一条路径补 `history/<md5>/index.json`（dry-run 预告 `[会补 project]`） |
-| `workbuddy-cn` / `workbuddy-intl` | 列 `sessions.user_id` + 项目空间表 `spaces(user_id)` | `UPDATE sessions.user_id`（`deleted_at` 行拒绝：`row-deleted`）；新版项目会话同步重绑 `sessions.space_id` | **要**（新版含 `spaces` 表时）：目标账号没有这个项目时新建 `spaces` + `space_folders` 行并重绑 `space_id`（dry-run 预告 `[会补 project]`）；非项目与老库不补 |
+| `workbuddy-cn` / `workbuddy-intl` | 列 `sessions.user_id` + 项目空间表 `spaces(user_id)` | `UPDATE sessions.user_id`（非本地 `transport` 拒绝：`cloud-session-unsupported`；`deleted_at >= 0` 行拒绝：`row-deleted`）；新版项目会话同步重绑 `sessions.space_id` | **要**（新版含 `spaces` 表时）：目标账号没有这个项目时新建 `spaces` + `space_folders` 行并重绑 `space_id`（dry-run 预告 `[会补 project]`）；非项目与老库不补 |
 | `codex` | 列 `threads.creator_*` | **只改线程库 `threads` 两列**；rollout 历史正文（含 `.jsonl.zst`）一个字节不动；线程库没有该行 → `mount-row-absent` 拒绝（绝不退回改 rollout）；读侧归属以 `threads` 行为准 | 不需要：`local-projects` 按安装共享 |
 | 其余（qoder/minimax/mimo/zcode/dsh/freebuff/codebuddy/opencode） | `single-account` | 不写，回 `switch-unsupported` + 依据 + 替代路径 | — |
 
@@ -281,6 +293,19 @@ ai-session-import switch-account --into <变体> --id <会话id,...> --account <
   （外部改缓存不会推给宿主 UI，扩展日志 `Loaded N conversations from HistoryStorage` 才算生效）
 - Codex 会固定带 `state5-host-predicate-unmeasured`（宿主列表是否真按 `threads.creator_*` 过滤未取证）
   与 `rollout-untouched`（明说正文没动）
+- **外围按账号状态缓存均不支持迁移**：`switch-account` 与 `import` 只操作会话正文及必需的项目/列表索引，不会读取或改写各宿主的侧栏快照、个人记忆目录、模型/运行态缓存等外围按账号数据（见 `references/program-spec.md`）。
+
+---
+
+## switch-provider
+
+```
+ai-session-import switch-provider --into <变体> --id <会话id,...> --provider <目标provider>
+                                  [--only-imported] [--apply | --dry-run]
+                                  [--lock-timeout <ms>] [--no-lock] [--json]
+```
+
+在**同一个 app 内部**把已存在会话的 provider 挂载切换为目标值（默认 dry-run，`--apply` 落盘）。当前仅 `codex` 为 `partition`（改写 `state_<N>.sqlite` 的 `threads.model_provider`），**绝不修改 rollout（`.jsonl` / `.jsonl.zst`）正文**；写前在 `<home>/.session-sync/backups/codex/switch-provider-*.json` 留原值快照。其余变体均返回 `switch-unsupported` 与依据。
 
 ---
 

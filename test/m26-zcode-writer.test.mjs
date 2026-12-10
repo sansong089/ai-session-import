@@ -185,3 +185,53 @@ test('幂等与 append：同一源重跑不重复插行，源长一轮后 append
   const list = listSessions('zcode', grown.ctx, {});
   assert.deepEqual(list.sessions.map((s) => s.id), [targetId], JSON.stringify(list.sessions));
 });
+
+test('hosts 锁定本地且写 provider=glm / cli_* 列，读侧排除绑定非 local host_id 的远端任务', () => {
+  const root = tmpHome('local-host-provider');
+  const cliFile = path.join(root, '.zcode', 'cli', 'db', 'db.sqlite');
+  const idxFile = path.join(root, '.zcode', 'v2', 'tasks-index.sqlite');
+  mkZcodeDb(cliFile, idxFile);
+
+  // 模拟完整 ZCode 桌面 hosts 表（position=0 为 remote:ssh）与 tasks 扩展列（cli_created_at / cli_updated_at / cli_deleted / host_id）
+  const idb = new DatabaseSync(idxFile);
+  idb.exec(`
+    CREATE TABLE hosts (host_id TEXT PRIMARY KEY, kind TEXT NOT NULL, position INTEGER NOT NULL);
+    INSERT INTO hosts (host_id, kind, position) VALUES ('remote:ssh', 'server', 0);
+    ALTER TABLE tasks ADD COLUMN host_id TEXT;
+    ALTER TABLE tasks ADD COLUMN root_path TEXT;
+    ALTER TABLE tasks ADD COLUMN cli_title TEXT;
+    ALTER TABLE tasks ADD COLUMN cli_created_at INTEGER;
+    ALTER TABLE tasks ADD COLUMN cli_updated_at INTEGER;
+    ALTER TABLE tasks ADD COLUMN cli_deleted INTEGER;
+  `);
+  idb.close();
+
+  mkClaudeSource(root, 's-local', 'D:/00-work/code/demo-app', ['本地提问']);
+  const { ctx, results } = importToZcode(root);
+  assert.equal(results[0].ok, true, JSON.stringify(results[0]));
+  const localId = results[0].targetId;
+
+  const task = read(idxFile, 'SELECT * FROM tasks WHERE task_id = ?', localId)[0];
+  assert.equal(task.provider, 'glm', '必须写 glm 才命中宿主桌面 listTaskMetas 过滤');
+  assert.equal(task.host_id, 'local', 'hosts 首条为 server 时仍须锁定/补建 local');
+  assert.ok(task.cli_created_at != null, 'cli_created_at 不能为空');
+  assert.ok(task.cli_updated_at != null, 'cli_updated_at 不能为空');
+  assert.equal(task.cli_deleted, 0);
+  const proj = read(idxFile, 'SELECT * FROM projects WHERE project_id = ?', task.project_id)[0];
+  assert.equal(proj.host_id, 'local');
+
+  // 插入一条绑定远端 server host_id 的会话，读侧 list/read 均应排除
+  const cli = new DatabaseSync(cliFile);
+  cli.prepare('INSERT INTO session (id, project_id, slug, directory, path, title, version, time_created, time_updated, task_type, title_source) VALUES (?,?,?,?,?,?,?,?,?,?,?)')
+    .run('sess_remote1', 'proj_remote', 'sess_remote1', '/srv/app', '/srv/app', '远端任务', '0.16.3', 1000, 2000, 'interactive', 'first_input');
+  cli.close();
+  const idb2 = new DatabaseSync(idxFile);
+  idb2.prepare('INSERT INTO tasks (workspace_key, workspace_path, task_id, title, created_at, updated_at, host_id) VALUES (?,?,?,?,?,?,?)')
+    .run('/srv/app', '/srv/app', 'sess_remote1', '远端任务', 1000, 2000, 'remote:ssh');
+  idb2.close();
+
+  const ids = listSessions('zcode', ctx, {}).sessions.map((s) => s.id);
+  assert.ok(ids.includes(localId), JSON.stringify(ids));
+  assert.equal(ids.includes('sess_remote1'), false, '绑定非 local host_id 的远端任务必须排除');
+  assert.equal(readSession('zcode', ctx, 'sess_remote1').session, null);
+});

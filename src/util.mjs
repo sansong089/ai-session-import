@@ -263,3 +263,20 @@ export function writeFileAtomic(file, content, opts = {}) {
   }
   return file;
 }
+
+/** 宿主设备标识字段名（读侧与便携包剥离，不带入 IR 与跨机迁移） */
+export function isDeviceMetaKey(key) {
+  return key === 'device_id' || key === 'deviceId' || key === 'initiator_peer_device_id';
+}
+
+export function stripDeviceMeta(value) {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((item) => stripDeviceMeta(item)).filter((item) => item !== undefined);
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (isDeviceMetaKey(k) || v === undefined) continue;
+    out[k] = stripDeviceMeta(v);
+  }
+  return out;
+}

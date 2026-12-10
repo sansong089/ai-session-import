@@ -33,6 +33,7 @@ import {
 } from './base.mjs';
 import { makeTitleSyncer } from './title-slots.mjs';
 import { fitTitleFor, TITLE_MAX } from '../titles.mjs';
+import { targetModeFor } from '../modes.mjs';
 import { accountIdOf, matchInternalRoot } from '../placement.mjs';
 import { currentAccount } from '../accounts.mjs';
 import { baseNameOf, cmpPath, isDir, uuidv7 } from '../util.mjs';
@@ -169,7 +170,11 @@ function buildLines(session, turns, targetId, startParent, provenance, opts = {}
     emit({
       type: 'session-meta',
       timestamp: session.createdAt || Date.now(),
-      meta: { 'codebuddy.ai/hostKind': 'unopted', ...(provenance ? { 'session-sync': provenance } : {}) },
+      meta: {
+        'codebuddy.ai/hostKind': 'unopted',
+        ...(opts.sessionMetaSourceMode ? { 'codebuddy.ai': { sourceMode: opts.sessionMetaSourceMode } } : {}),
+        ...(provenance ? { 'session-sync': provenance } : {}),
+      },
     });
     if (opts.title) emit({ type: 'ai-title', timestamp: session.createdAt || Date.now(), aiTitle: String(opts.title) });
   }
@@ -448,8 +453,11 @@ function inspectWorkbuddySwitch(ctx, variant, db, { targetId, account, onlyImpor
     return { ok: false, action: 'not-found', error: `row-not-found: sessions 表里没有 ${id}`, sourceAccount: null, targetAccount: uid, warnings };
   }
   const sourceAccount = row.user_id != null && String(row.user_id) !== '' ? String(row.user_id) : null;
-  if (cols.includes('deleted_at') && row.deleted_at != null) {
-    return { ok: false, action: 'refused', error: 'row-deleted: 宿主已删除该行（列表谓词含 deleted_at IS NULL），改标也不会可见', sourceAccount, targetAccount: uid, warnings };
+  if (cols.includes('transport') && row.transport != null && String(row.transport).trim() && String(row.transport).trim() !== 'local') {
+    return { ok: false, action: 'refused', error: `cloud-session-unsupported: transport=${row.transport} 为云端/非本地会话，仅支持本地会话切账号`, sourceAccount, targetAccount: uid, warnings };
+  }
+  if (cols.includes('deleted_at') && row.deleted_at != null && Number(row.deleted_at) >= 0) {
+    return { ok: false, action: 'refused', error: 'row-deleted: 宿主已删除该行（列表谓词含 deleted_at IS NULL OR deleted_at < 0），改标也不会可见', sourceAccount, targetAccount: uid, warnings };
   }
 
   const hasSpace = cols.includes('space_id') && tableExists(db, 'spaces');
@@ -562,7 +570,7 @@ export function upsertSessionIndex(ctx, variant, info) {
 
     const id = String(info.targetId);
     const hasSpace = scols.includes('space_id');
-    const existingCols = ['id', ...(scols.includes('user_id') ? ['user_id'] : []), ...(hasSpace ? ['space_id'] : [])];
+    const existingCols = ['id', ...(scols.includes('user_id') ? ['user_id'] : []), ...(hasSpace ? ['space_id'] : []), ...(scols.includes('mode') ? ['mode'] : [])];
     const existing = db.prepare(`SELECT ${existingCols.join(', ')} FROM sessions WHERE id = ?`).get(id);
     const hostDeviceId = readHostDeviceId(ctx, variant);
     const now = Date.now();
@@ -586,6 +594,10 @@ export function upsertSessionIndex(ctx, variant, info) {
         ['last_activity_at', updatedAt],
       ];
       if (info.model) sets.push(['model', info.model]);
+      if (info.mode != null && isImportedBody(ctx, variant, id) && (info.force || !existing.mode)) {
+        sets.push(['mode', info.mode], ['source_mode', info.sourceMode ?? null]);
+        if (info.expertId) sets.push(['expert_id', info.expertId]);
+      }
       // 存量导入行的索引自愈：只补我们自己写过的行里缺的 space_id，宿主原生行一律不动
       if (hasSpace && !existing.space_id && isImportedBody(ctx, variant, id)) {
         const ownerUid = existing.user_id ? String(existing.user_id) : null;
@@ -624,9 +636,10 @@ export function upsertSessionIndex(ctx, variant, info) {
       ['transport', 'local'],
       ['unread', 0],
       ['model', info.model || null],
-      ['mode', null],
-      ['source_mode', null],
+      ['mode', info.mode ?? null],
+      ['source_mode', info.sourceMode ?? null],
       ['thought_level', null],
+      ...(info.expertId ? [['expert_id', info.expertId]] : []),
     ];
     if (hasSpace && spaceId) wanted.push(['space_id', spaceId]);
     insertRowFiltered(db, 'sessions', wanted);
@@ -1009,6 +1022,7 @@ export function createWorkbuddyWriter({ variant }) {
       let backup = null;
       let concurrentRetries = 0;
 
+      const mappedMode = targetModeFor(variant, session);
       if (mode === 'append') {
         backup = backupIfExists(file, ctx, variant);
         let warnedNoParent = false;
@@ -1025,7 +1039,11 @@ export function createWorkbuddyWriter({ variant }) {
       } else {
         const pre = preflightOverwrite(file, { force });
         if (pre) return { ok: false, ...pre, path: file, targetId, warnings };
-        const built = buildLines(session, turns, targetId, null, provenance, { withHeader: true, title: title ?? session.title });
+        const built = buildLines(session, turns, targetId, null, provenance, {
+          withHeader: true,
+          title: title ?? session.title,
+          sessionMetaSourceMode: mappedMode.sessionMetaSourceMode,
+        });
         backup = backupIfExists(file, ctx, variant);
         writeJsonlFile(file, built);
         lines = built.length;
@@ -1041,6 +1059,10 @@ export function createWorkbuddyWriter({ variant }) {
         scope: scope ?? session.scope ?? null,
         account,
         model: session.model,
+        mode: mappedMode.mode,
+        sourceMode: mappedMode.sourceMode,
+        expertId: mappedMode.expertId,
+        force,
         createdAt: session.createdAt,
         updatedAt: session.updatedAt,
       });

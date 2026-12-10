@@ -29,6 +29,7 @@ import { assembleTurns, deriveTitle, stripSystemInjections, walkFiles, toMs, fil
   parseArgs, pushAssistantItem } from './base.mjs';
 import { outputText } from '../text.mjs';
 import { previewTitle } from '../titles.mjs';
+import { normalizeMode } from '../modes.mjs';
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 export const PROVENANCE_EVENT_TYPE = 'session-sync/provenance';
@@ -397,6 +398,7 @@ export const dshReader = {
         turns: userMsgs,
         turnsApprox: truncated,
         model,
+        mode: normalizeMode(h.agentPreset),
         subagent: isSubagent,
         parentSession: h.parentSession,
         provenance: provenance || readSidecarProvenance(path.join(s.dir, 'provenance')),
@@ -455,6 +457,7 @@ export const dshReader = {
       createdAt: h.createdAt,
       updatedAt,
       model,
+      mode: normalizeMode(h.agentPreset),
       scope: sig.scope,
       turns,
       meta: {

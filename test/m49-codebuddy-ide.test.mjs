@@ -14,6 +14,8 @@ import crypto from 'node:crypto';
 import { makeCtx } from '../src/hosts.mjs';
 import { listSessions, readSession } from '../src/readers/index.mjs';
 import { codebuddyIdeWriter } from '../src/writers/codebuddy-ide.mjs';
+import { codebuddyRootCoords, codebuddyAccountOf, ideNameOf } from '../src/readers/codebuddy-ide.mjs';
+import { planImport, executePlan } from '../src/import.mjs';
 import { makeSession, messageItem, reasoningItem, toolCallItem, toolResultItem, sessionCoreFingerprints } from '../src/ir.mjs';
 import { stripSystemInjections } from '../src/readers/base.mjs';
 
@@ -399,4 +401,61 @@ test('codebuddy-ide：真实本机扩展数据能列出会话（无数据时跳�
   assert.equal(r.ok, true, JSON.stringify(r.errors));
   if (r.sessions.length === 0) return t.skip('真实扩展目录里暂无会话');
   assert.ok(r.sessions.some((s) => s.title && s.title !== 'untitled'), '标题应来自宿主索引');
+});
+
+test('codebuddy-ide reader：四段工作区别名路径 <uid>/<ide>/<base64>/history 与 default/<ide>/<base64>/history 正确解析', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-m49-alias-'));
+  const data = path.join(root, 'Data');
+  const ctx = makeCtx({ home: root, platform: 'win32', localAppData: path.join(root, 'AppData', 'Local'), env: { CODEBUDDY_EXTENSION_DATA: data } });
+  const uid = '928b817d45f24d47859661e1b5548d28';
+  const cwdA = 'D:/work/alpha';
+  const cwdB = 'D:/work/beta';
+
+  const aliasUidHist = path.join(data, uid, 'VSCode', 'ZDovMDAtd29yay9hbHBoYQ', 'history');
+  const aliasDefHist = path.join(data, 'default', 'CodeBuddyIDE', 'cDovMDAtd29yay9iZXRh', 'history');
+  assert.deepEqual(codebuddyRootCoords(aliasUidHist, data), { user: uid, ide: 'VSCode', uid, canonical: false });
+  assert.deepEqual(codebuddyRootCoords(aliasDefHist, data), { user: 'default', ide: 'CodeBuddyIDE', uid: null, canonical: false });
+  assert.equal(codebuddyAccountOf(aliasUidHist), uid);
+  assert.equal(ideNameOf(aliasUidHist), 'VSCode');
+  assert.equal(codebuddyAccountOf(aliasDefHist), null);
+  assert.equal(ideNameOf(aliasDefHist), 'CodeBuddyIDE');
+
+  writeConversation(data, { user: uid, ide: 'VSCode', uid: 'ZDovMDAtd29yay9hbHBoYQ', cwd: cwdA, id: 'alias-uid-1', name: '别名UID', messages: [{ role: 'user', content: userText('你好') }] });
+  writeConversation(data, { user: 'default', ide: 'CodeBuddyIDE', uid: 'cDovMDAtd29yay9iZXRh', cwd: cwdB, id: 'alias-def-1', name: '别名默认', messages: [{ role: 'user', content: userText('测试') }] });
+
+  const listed = listSessions('codebuddy-ide', ctx, {}).sessions;
+  const rUid = listed.find((s) => s.id === 'alias-uid-1');
+  assert.equal(rUid.account?.id, uid);
+  assert.equal(rUid.copies[0].ide, 'VSCode');
+  const rDef = listed.find((s) => s.id === 'alias-def-1');
+  assert.equal(rDef.account, null);
+  assert.equal(rDef.copies[0].ide, 'CodeBuddyIDE');
+});
+
+test('codebuddy-ide writer + import 编排：双 IDE 层共存时 --ide 收敛目标而不报 account-ambiguous', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ss-m49-ide-flag-'));
+  const data = path.join(root, 'Data');
+  const ctx = makeCtx({ home: root, platform: 'win32', localAppData: path.join(root, 'AppData', 'Local'), env: { CODEBUDDY_EXTENSION_DATA: data } });
+  const uid = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const cwd = 'D:/work/multi-ide';
+  writeConversation(data, { user: uid, ide: 'CodeBuddyIDE', uid, cwd, id: 'seed-cb', name: 'cb', messages: [{ role: 'user', content: userText('seed1') }] });
+  writeConversation(data, { user: uid, ide: 'VSCode', uid, cwd, id: 'seed-vsc', name: 'vsc', messages: [{ role: 'user', content: userText('seed2') }] });
+
+  const claudeDir = path.join(root, '.claude', 'projects', 'p');
+  fs.mkdirSync(claudeDir, { recursive: true });
+  const srcId = 'cc999999-1111-2222-3333-444444444444';
+  fs.writeFileSync(path.join(claudeDir, `${srcId}.jsonl`), [
+    JSON.stringify({ parentUuid: null, type: 'user', sessionId: srcId, cwd, uuid: 'u1', timestamp: new Date(T0).toISOString(), message: { role: 'user', content: [{ type: 'text', text: '去 VSCode 层' }] } }),
+    JSON.stringify({ parentUuid: 'u1', type: 'assistant', sessionId: srcId, cwd, uuid: 'a1', timestamp: new Date(T0 + 1000).toISOString(), message: { role: 'assistant', model: 'm', content: [{ type: 'text', text: '收到' }] } }),
+  ].join('\n') + '\n', 'utf8');
+
+  // 同 uid 下同时装了两个 IDE 层但未给 --ide → 不猜测，报 account-ambiguous
+  const ambig = executePlan(ctx, planImport(ctx, { from: ['claude'], into: ['codebuddy-ide'], account: uid }), { apply: true, lock: false });
+  assert.equal(ambig[0].ok, false);
+  assert.equal(ambig[0].error, 'account-ambiguous');
+
+  // 给 --ide VSCode → 精确落进 VSCode 层，不动 CodeBuddyIDE 层
+  const targeted = executePlan(ctx, planImport(ctx, { from: ['claude'], into: ['codebuddy-ide'], account: uid, ide: 'VSCode' }), { apply: true, lock: false });
+  assert.equal(targeted[0].ok, true, JSON.stringify(targeted[0]));
+  assert.ok(targeted[0].path.startsWith(path.join(data, uid, 'VSCode', uid, 'history')), `应写入 VSCode 层：${targeted[0].path}`);
 });

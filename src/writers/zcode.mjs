@@ -11,12 +11,13 @@
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { turnToMessages } from './opencode-classic.mjs';
-import { tableExists, firstExisting } from '../readers/base.mjs';
+import { tableExists, tableColumns, firstExisting } from '../readers/base.mjs';
 import { ensureDir, isFile, cmpPath, nowMs, uuidv7 } from '../util.mjs';
 import { roleRoots } from '../roots.mjs';
 import { makeTitleSyncer } from './title-slots.mjs';
 import { insertRowFiltered, newNodeId, resolveKeyWhere, updateRowFiltered } from './base.mjs';
 import { fitTitleFor, TITLE_MAX } from '../titles.mjs';
+import { targetModeFor } from '../modes.mjs';
 
 const FALLBACK_VERSION = '0.16.3'; // 现网实测的最大版本串；库里一行都没有时用它
 
@@ -89,7 +90,12 @@ function ensureProjectRow(db, directory, now) {
   }
   let hostId = 'local';
   if (tableExists(db, 'hosts')) {
-    const h = db.prepare('SELECT host_id FROM hosts ORDER BY position ASC LIMIT 1').get();
+    const hcols = tableColumns(db, 'hosts');
+    const orderExpr = hcols.includes('position') ? ', position ASC' : '';
+    const sql = hcols.includes('kind')
+      ? `SELECT host_id FROM hosts WHERE host_id = 'local' OR kind = 'local' ORDER BY CASE WHEN host_id = 'local' THEN 0 ELSE 1 END${orderExpr} LIMIT 1`
+      : "SELECT host_id FROM hosts WHERE host_id = 'local' LIMIT 1";
+    const h = db.prepare(sql).get();
     if (h?.host_id) hostId = String(h.host_id);
     else insertRowFiltered(db, 'hosts', [['host_id', 'local'], ['kind', 'local'], ['position', 0]], { verb: 'INSERT OR IGNORE' });
   }
@@ -134,12 +140,13 @@ function upsertTaskRow(db, row, { keepTitle = false } = {}) {
     workspacePath: row.directory,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
-    mode: 'build',
+    mode: row.mode || 'build',
   });
   const searchable = `${displayTitle} ${row.searchable}`.trim().slice(0, 2000);
   const projectId = proj?.projectId ?? prevRow?.project_id ?? null;
   const hostId = proj?.hostId ?? prevRow?.host_id ?? 'local';
   const rootPath = proj?.rootPath ?? prevRow?.root_path ?? row.directory;
+  const taskMode = row.mode || 'build';
   const all = [
     ['workspace_key', row.directory],
     ['workspace_path', row.directory],
@@ -149,8 +156,8 @@ function upsertTaskRow(db, row, { keepTitle = false } = {}) {
     // 侧栏显示的是「title_overridden=0 时的 cli_title」：只写 title 会同步了却看不见
     ['cli_title', displayTitle],
     ['task_status', 'completed'],
-    ['provider', null],
-    ['mode', 'build'],
+    ['provider', 'glm'],
+    ['mode', taskMode],
     ['model', null],
     ['migration_source', null],
     ['forked_from_task_id', null],
@@ -165,10 +172,13 @@ function upsertTaskRow(db, row, { keepTitle = false } = {}) {
     ['host_id', hostId],
     ['root_path', rootPath],
     ['project_id', projectId],
+    ['cli_created_at', prevRow?.cli_created_at ?? row.createdAt],
+    ['cli_updated_at', row.updatedAt],
+    ['cli_deleted', 0],
   ];
   const updateCols = keepTitle && String(prevRow?.title ?? '').trim()
-    ? ['task_status', 'updated_at', 'searchable_text', 'deleted', 'archived', 'host_id', 'root_path', 'project_id']
-    : ['title', 'cli_title', 'task_status', 'updated_at', 'meta_json', 'searchable_text', 'deleted', 'archived', 'host_id', 'root_path', 'project_id'];
+    ? ['task_status', 'provider', 'updated_at', 'cli_created_at', 'cli_updated_at', 'cli_deleted', 'searchable_text', 'deleted', 'archived', 'host_id', 'root_path', 'project_id']
+    : ['title', 'cli_title', 'task_status', 'provider', 'mode', 'updated_at', 'cli_created_at', 'cli_updated_at', 'cli_deleted', 'meta_json', 'searchable_text', 'deleted', 'archived', 'host_id', 'root_path', 'project_id'];
   const ins = insertRowFiltered(db, 'tasks', all, {
     onConflict: {
       conflictCols: ['workspace_key', 'task_id'],
@@ -276,6 +286,7 @@ export const zcodeWriter = {
     // create 与 syncTitle 必须同一口径：create 不截、sync 截 300 的话，
     // 首次导入后立刻处于「检测到漂移」状态，每轮都在改一个本来就对的名字
     const title = fitTitleFor('zcode', session.title).value || 'imported session';
+    const zcodeMode = targetModeFor('zcode', session);
 
     const db = new DatabaseSync(file);
     let inserted = 0;
@@ -344,7 +355,7 @@ export const zcodeWriter = {
             ['session_id', targetId],
             ['time_created', ts],
             ['time_updated', ts],
-            ['data', JSON.stringify({ role: msg.role, time: { created: ts }, agent: 'build', model: { providerID: 'session-sync', modelID: session.model || 'unknown' } })],
+            ['data', JSON.stringify({ role: msg.role, time: { created: ts }, mode: zcodeMode, agent: zcodeMode, model: { providerID: 'session-sync', modelID: session.model || 'unknown' } })],
             ['sequence', msgSeq++],
           ];
           const msgIns = insertRowFiltered(db, 'message', msgAll, { ifEmpty: 'skip' });
@@ -410,7 +421,7 @@ export const zcodeWriter = {
         const firstUser = (session.turns ?? []).find((t) => t.role === 'user');
         const searchable = JSON.stringify(firstUser?.items ?? '').slice(0, 600);
         // append 不动侧栏显示名：标题只由 syncTitle 通道写（带 title_overridden guard）
-        const up = upsertTaskRow(idb, { directory, taskId: String(targetId), title, createdAt, updatedAt, searchable }, { keepTitle: mode === 'append' });
+        const up = upsertTaskRow(idb, { directory, taskId: String(targetId), title, createdAt, updatedAt, searchable, mode: zcodeMode }, { keepTitle: mode === 'append' });
         if (!up.ok) {
           warnings.push('tasks-table-absent: tasks-index 里没有 tasks 表，侧栏不会列出');
         } else if (up.projectCreated) {

@@ -13,6 +13,7 @@ import { isDir, isFile } from '../util.mjs';
 import { candidateRoots, roleRoots } from '../roots.mjs';
 import { claudeLikeReplayEntries } from './claude.mjs';
 import { previewTitle } from '../titles.mjs';
+import { normalizeMode } from '../modes.mjs';
 
 function entriesOf(ctx, variant, role) {
   // tasks / sessions 都是显式 role 了，不再用「不是 sessions 就是 tasks」的排除法
@@ -174,8 +175,9 @@ function parseTask(dir, id, variant) {
     createdAt: firstTs,
     updatedAt: Math.max(lastTs, firstTs),
     model: meta.modelInfo?.modelId ?? null,
+    mode: normalizeMode(meta.mode),
     turns,
-    meta: { sourcePath: dir },
+    meta: { sourcePath: dir, ...(meta.mode ? { mode: meta.mode, ...(variant === 'kilo' ? { kiloMode: meta.mode } : {}) } : {}) },
   });
   applyProvenanceToIR(session, prov);
   return finalizeSession(session);
@@ -202,6 +204,7 @@ function parseSessionDoc(entry, variant) {
     createdAt: toMs(meta.started_at) || dirTime(entry.dir),
     updatedAt: Math.max(toMs(meta.ended_at) || 0, turns.at(-1)?.startedAt || 0, toMs(meta.started_at) || 0),
     model: meta.model ?? null,
+    mode: normalizeMode(meta.mode),
     turns,
     meta: { sourcePath: entry.dir, messagesPath: entry.msgFile, status: meta.status ?? null, provider: meta.provider ?? null },
   });
@@ -236,6 +239,7 @@ function summarizeSessionDoc(entry, variant) {
     updatedAt: Math.max(toMs(meta.ended_at) || 0, lastTs, toMs(meta.started_at) || 0),
     turns,
     model: meta.model ?? null,
+    mode: normalizeMode(meta.mode),
     provenance: storeProvenance(meta),
     source: 'sessions',
     sourcePath: entry.dir,
@@ -290,6 +294,7 @@ export function createClineFamilyReader({ variant }) {
             createdAt: ts,
             updatedAt: ts,
             turns,
+            mode: normalizeMode(meta.mode),
             provenance: storeProvenance(meta),
             source: 'tasks',
             sourcePath: dir,

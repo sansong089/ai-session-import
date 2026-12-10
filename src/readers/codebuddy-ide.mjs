@@ -25,6 +25,7 @@ import {
 import { applyProvenanceToIR, readSidecarProvenance } from '../provenance.mjs';
 import { assembleTurns, deriveTitle, stripSystemInjections, safeJson, toMs, fileMtime, inTimeRange } from './base.mjs';
 import { canonicalDirPath, cmpPath } from '../util.mjs';
+import { normalizeMode } from '../modes.mjs';
 
 function dataRoot(ctx) {
   return codebuddyExtensionDataRoot(ctx).path;
@@ -214,50 +215,66 @@ function cwdFromEntries(wsKey, wsIndex, workspaceCwd = '') {
   return workspaceCwd || wsIndex.get(wsKey) || '';
 }
 
-// history 目录的父级是 uid，再上一级才是 IDE 名；default 账户没有 uid 层
-function ideNameOf(historyDir) {
-  const segs = String(historyDir).split(/[\\/]/);
-  const h = segs.lastIndexOf('history');
-  const before = h > 0 ? segs[h - 1] : '';
-  if (h > 1 && /^[0-9a-f-]{16,}$/i.test(before)) return segs[h - 2];
-  return before;
-}
-
-// 这一家的账户目录层用 uuid（实测与 WorkBuddy 同源）；base64 形态的层名不是账号
+// 这一家的账户目录层用 uuid（实测与 WorkBuddy 同源）；base64 形态的层名是工作区别名，不是账号也不是 IDE 名
 const UID_SEGMENT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$|^[0-9a-f]{32}$/i;
 
-/** 账号 uid = `<user>/<ide>/<uid>/history` 里紧邻 history 的那一段；default 层没有 → null */
-export function codebuddyAccountOf(historyDir) {
-  const segs = String(historyDir).split(/[\\/]/);
+function parseHistoryCoords(historyDir, dataRootPath = null) {
+  const segs = dataRootPath
+    ? path.relative(dataRootPath, historyDir).split(/[\\/]/).filter(Boolean)
+    : String(historyDir).split(/[\\/]/).filter(Boolean);
+  if (dataRootPath && (segs[0] === '..' || path.isAbsolute(segs.join('/')))) return null;
   const h = segs.lastIndexOf('history');
   if (h < 1) return null;
-  const seg = segs[h - 1];
-  return UID_SEGMENT.test(seg) ? seg : null;
+  if (dataRootPath) {
+    if (h === 2) {
+      const [user, ide] = segs;
+      if (!user || !ide) return null;
+      return { user, ide, uid: null, canonical: !UID_SEGMENT.test(ide) };
+    }
+    if (h === 3) {
+      const [user, ide, seg3] = segs;
+      if (!user || !ide || !seg3) return null;
+      if (UID_SEGMENT.test(seg3)) return { user, ide, uid: seg3, canonical: true };
+      // 四段非 UUID 形态（如 <user>/<ide>/<base64-alias>/history）：ide 在 h-2，账号（若 user 是 UUID）保留 user
+      return { user, ide, uid: UID_SEGMENT.test(user) ? user : null, canonical: false };
+    }
+    const seg = segs[h - 1];
+    if (UID_SEGMENT.test(seg)) {
+      const ide = segs[h - 2];
+      const user = segs[h - 3] ?? segs[0];
+      if (!ide || !user) return null;
+      return { user, ide, uid: seg, canonical: true };
+    }
+    return null;
+  }
+  const seg1 = segs[h - 1];
+  const seg2 = h > 1 ? segs[h - 2] : '';
+  const seg3 = h > 2 ? segs[h - 3] : '';
+  if (UID_SEGMENT.test(seg1)) return { user: seg3 || null, ide: seg2, uid: seg1, canonical: true };
+  if (seg2 === 'default') return { user: seg2, ide: seg1, uid: null, canonical: true };
+  if (seg3 === 'default' || UID_SEGMENT.test(seg3)) {
+    return { user: seg3, ide: seg2, uid: UID_SEGMENT.test(seg3) ? seg3 : null, canonical: false };
+  }
+  return { user: seg2 || null, ide: seg1, uid: null, canonical: false };
+}
+
+export function ideNameOf(historyDir, dataRootPath = null) {
+  return parseHistoryCoords(historyDir, dataRootPath)?.ide ?? '';
+}
+
+/** 账号 uid = `<user>/<ide>/<uid>/history` 里紧邻 history 的那一段，或四段工作区别名层的 `<user>`；default 层没有 → null */
+export function codebuddyAccountOf(historyDir, dataRootPath = null) {
+  return parseHistoryCoords(historyDir, dataRootPath)?.uid ?? null;
 }
 
 /**
  * 账号目录坐标：{user, ide, uid, canonical}（uid = null 表示 default 账号层，没有账号目录）。
  * 写侧「切到目标账号」要靠它拼出 `<Data>/<user>/<ide>/<uid>/history`。
- * 实测还有第四种层（`Data/default/CodeBuddyIDE/<base64(工作区路径)>/history`、genie 别名层）：
+ * 实测还有第四种层（`Data/<user>/<ide>/<base64(工作区路径)>/history`、genie 别名层）：
  * 那些层里确实有会话，但它们不是账号坐标 → canonical=false，只列不选。
  */
-export function codebuddyRootCoords(historyDir, dataRoot) {
-  const rel = path.relative(dataRoot, historyDir);
-  const segs = rel.split(/[\\/]/).filter(Boolean);
-  const h = segs.lastIndexOf('history');
-  if (h < 1) return null;
-  const seg = segs[h - 1];
-  if (UID_SEGMENT.test(seg)) {
-    const ide = segs[h - 2];
-    const user = segs[h - 3] ?? segs[0];
-    if (!ide || !user) return null;
-    return { user, ide, uid: seg, canonical: true };
-  }
-  // <user>/<ide>/history 形态（default 账号层）
-  const ide = seg;
-  const user = segs[h - 2];
-  if (!user) return null;
-  return { user, ide, uid: null, canonical: h === 2 };
+export function codebuddyRootCoords(historyDir, dataRootPath) {
+  return dataRootPath ? parseHistoryCoords(historyDir, dataRootPath) : null;
 }
 
 /**
@@ -322,17 +339,17 @@ export function codebuddyPickBest(copies) {
   return best;
 }
 
-function accountOf(historyDir, variant = 'codebuddy-ide') {
-  const id = codebuddyAccountOf(historyDir);
+function accountOf(historyDir, dataRootPath = null, variant = 'codebuddy-ide') {
+  const id = codebuddyAccountOf(historyDir, dataRootPath);
   return id ? { variant, id, name: null } : null;
 }
 
 /** 会话所属账号目录的坐标标签，供 list/show 与写侧「按账号取副本」共用 */
-function copyLabel(copy) {
-  return { account: accountOf(copy.dir), ide: ideNameOf(copy.dir), ws: copy.ws, messageCount: copy.messageCount, path: copy.convDir };
+function copyLabel(copy, dataRootPath = null) {
+  return { account: accountOf(copy.dir, dataRootPath), ide: ideNameOf(copy.dir, dataRootPath), ws: copy.ws, messageCount: copy.messageCount, path: copy.convDir };
 }
 
-function rowFromCopy(copy, wsIndex, copies = []) {
+function rowFromCopy(copy, wsIndex, copies = [], dataRootPath = null) {
   const { entries, model, workspaceCwd } = entriesOf(copy.convDir, copy.ordered);
   const cwd = cwdFromEntries(copy.ws, wsIndex, workspaceCwd);
   const turns = assembleTurns(entries.map((e) => ({ ...e, ts: copy.createdAt || 0 })));
@@ -345,14 +362,15 @@ function rowFromCopy(copy, wsIndex, copies = []) {
     updatedAt: copy.updatedAt,
     turns: turns.length,
     model,
+    mode: normalizeMode(copy.wsEntry?.type),
     provenance: readSidecarProvenance(copy.convIndexFile),
     sourcePath: copy.convIndexFile,
     source: 'db',
     // 账号只作展示与写侧归属，读侧绝不按它过滤（D3）
-    account: accountOf(copy.dir),
+    account: accountOf(copy.dir, dataRootPath),
     // 同一 id 可能同时存在于多个账号/IDE 缓存里：把全部副本坐标带出来，
     // 用户才看得见「这条在哪几处、哪处最全」，switch-account 也按坐标选源/目标副本
-    copies: copies.map(copyLabel),
+    copies: copies.map((c) => copyLabel(c, dataRootPath)),
   };
 }
 
@@ -361,6 +379,7 @@ function rowFromCopy(copy, wsIndex, copies = []) {
  * 写侧 append/verify 与 switch-account 必须走这条路径，否则同 id 多副本时会解到另一份上。
  */
 export function readCopyAsIr(ctx, copy, wsIndex = workspaceIndex(ctx)) {
+  const root = dataRoot(ctx);
   const { entries, model, workspaceCwd } = entriesOf(copy.convDir, copy.ordered);
   const cwd = cwdFromEntries(copy.ws, wsIndex, workspaceCwd);
   const turns = assembleTurns(entries.map((e) => ({ ...e, ts: copy.createdAt || 0 })));
@@ -372,9 +391,10 @@ export function readCopyAsIr(ctx, copy, wsIndex = workspaceIndex(ctx)) {
     createdAt: copy.createdAt,
     updatedAt: copy.updatedAt,
     model,
-    account: accountOf(copy.dir),
+    mode: normalizeMode(copy.wsEntry?.type),
+    account: accountOf(copy.dir, root),
     turns,
-    meta: { sourcePath: copy.convIndexFile, ide: ideNameOf(copy.dir), historyRoot: copy.dir },
+    meta: { sourcePath: copy.convIndexFile, ide: ideNameOf(copy.dir, root), historyRoot: copy.dir, ...(copy.wsEntry?.type ? { conversationType: copy.wsEntry.type } : {}) },
   });
   applyProvenanceToIR(session, readSidecarProvenance(copy.convIndexFile));
   return finalizeSession(session);
@@ -389,11 +409,12 @@ export const codebuddyIdeReader = {
   },
 
   list(ctx, opts = {}) {
+    const root = dataRoot(ctx);
     const wsIndex = workspaceIndex(ctx);
     const out = [];
     for (const copies of codebuddyConversationMap(ctx).values()) {
       const best = codebuddyPickBest(copies);
-      if (best) out.push(rowFromCopy(best, wsIndex, copies));
+      if (best) out.push(rowFromCopy(best, wsIndex, copies, root));
     }
     return out.filter((s) => inTimeRange(s, opts));
   },

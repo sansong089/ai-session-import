@@ -16,6 +16,7 @@ import { decodeZstdFramesAll } from '../readers/dsh.mjs';
 import { canonicalDirPath, ensureDir, isDir } from '../util.mjs';
 import { roleRoots } from '../roots.mjs';
 import { makeTitleSyncer } from './title-slots.mjs';
+import { targetModeFor } from '../modes.mjs';
 
 function sessionsRoot(ctx) {
   return roleRoots('dsh', ctx, 'sessions')[0]?.path ?? null;
@@ -288,7 +289,7 @@ export const dshWriter = {
           parentSession: null,
           isSeeded: false,
           delegationDepth: 0,
-          agentPreset: 'standard',
+          agentPreset: targetModeFor('dsh', session),
           seq: seq++,
         },
         ...(session.title

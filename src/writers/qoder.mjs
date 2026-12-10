@@ -23,6 +23,7 @@ import { VARIANTS } from '../hosts.mjs';
 import { createClaudeFamilyWriter } from './claude.mjs';
 import { backupIfExists, insertRowFiltered, newNodeId, outputText, updateRowFiltered } from './base.mjs';
 import { tableColumns } from '../readers/base.mjs';
+import { targetModeFor } from '../modes.mjs';
 import { provenanceFromObject } from '../provenance.mjs';
 import { nowMs, ensureDir, baseNameOf } from '../util.mjs';
 import { candidateRoots } from '../roots.mjs';
@@ -325,7 +326,7 @@ export function createQoderWriter({ variant }) {
         session_id: String(targetId),
         session_kind: 'standard',
         conversation_mode: 'normal',
-        product_mode: 'coding',
+        product_mode: targetModeFor(variant, session),
         title: fitTitleFor(variant, normalizeText(String(session.title ?? ''))).value || 'session-sync 导入会话',
         cwd: String(session.cwd ?? ''),
         workspace_id: workspaceId,

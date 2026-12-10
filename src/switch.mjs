@@ -16,8 +16,43 @@
 import { listSessions } from './readers/index.mjs';
 import { getWriter } from './writers/index.mjs';
 import { accountModelOf, PARTITION } from './accounts.mjs';
+import { providerModelOf, PROVIDER_PARTITION } from './providers.mjs';
 import { accountIdOf } from './placement.mjs';
 import { acquireLock } from './lock.mjs';
+
+function normalizeVariants(variant, variants) {
+  return variants ?? (variant ? [variant] : []);
+}
+
+function executeLockedBatch(ctx, plan, { apply = false, lock = true, lockTimeoutMs = 30000, runItem }) {
+  if (plan.fatal) return [{ variant: plan.variant, fatal: true, executed: false, ok: false, error: plan.fatal }];
+  if (!apply) {
+    return plan.items.map((p) => ({ ...p, executed: false, dryRun: true }));
+  }
+  const writer = getWriter(plan.variant);
+  let lk = null;
+  if (lock) {
+    lk = acquireLock(`target:${plan.variant}`, { timeoutMs: lockTimeoutMs });
+    if (!lk.ok) return plan.items.map((p) => ({ ...p, executed: false, ok: false, error: 'lock-timeout', holder: lk.holder, waitedMs: lk.waitedMs }));
+  }
+  const results = [];
+  try {
+    for (const p of plan.items) {
+      if (p.action === 'error') {
+        results.push({ ...p, executed: false, ok: false, error: p.error });
+        continue;
+      }
+      if (p.action === 'already') {
+        results.push({ ...p, executed: false, ok: true });
+        continue;
+      }
+      results.push(runItem(p, writer));
+    }
+  } finally {
+    lk?.release();
+  }
+  return results;
+}
 
 /** 目标账号对象：写侧统一收 {variant,id,name,accountId}，codex 还要 accountId，别在这里丢字段 */
 function targetAccountOf(variant, raw, known = []) {
@@ -114,6 +149,21 @@ export function planSwitch(ctx, { variant, variants = null, ids = [], account = 
       warnings: [],
     };
     if (!s) {
+      if (typeof writer.switchPreview === 'function') {
+        try {
+          const pv = writer.switchPreview(ctx, { targetId: id, account: accountTarget, ide });
+          if (pv && !pv.ok && pv.action === 'refused') {
+            item.action = 'refused';
+            item.error = pv.error;
+            item.fromAccount = pv.sourceAccount ?? null;
+            item.warnings.push(...(pv.warnings ?? []));
+            plan.items.push(item);
+            continue;
+          }
+        } catch (err) {
+          item.warnings.push(`preview-failed: ${String(err?.message ?? err)}`);
+        }
+      }
       item.action = 'error';
       item.error = 'not-found: 该变体的列表里没有这条会话（id 写错 / 被过滤条件挡掉 / 宿主已删除）；换 app 请用 import';
       plan.items.push(item);
@@ -156,28 +206,12 @@ export function planSwitch(ctx, { variant, variants = null, ids = [], account = 
  * 两者都不是「换挂载」。目标账号已有同 id 时写侧直接拒绝（target-occupied）。
  */
 export function executeSwitch(ctx, plan, { apply = false, onlyImported = false, lock = true, lockTimeoutMs = 30000 } = {}) {
-  if (plan.fatal) return [{ variant: plan.variant, fatal: true, executed: false, ok: false, error: plan.fatal }];
-  if (!apply) {
-    return plan.items.map((p) => ({ ...p, executed: false, dryRun: true }));
-  }
-  const writer = getWriter(plan.variant);
   const account = plan.accountTarget ?? { variant: plan.variant, id: plan.targetAccount };
-  let lk = null;
-  if (lock) {
-    lk = acquireLock(`target:${plan.variant}`, { timeoutMs: lockTimeoutMs });
-    if (!lk.ok) return plan.items.map((p) => ({ ...p, executed: false, ok: false, error: 'lock-timeout', holder: lk.holder, waitedMs: lk.waitedMs }));
-  }
-  const results = [];
-  try {
-    for (const p of plan.items) {
-      if (p.action === 'error') {
-        results.push({ ...p, executed: false, ok: false, error: p.error });
-        continue;
-      }
-      if (p.action === 'already') {
-        results.push({ ...p, executed: false, ok: true });
-        continue;
-      }
+  return executeLockedBatch(ctx, plan, {
+    apply,
+    lock,
+    lockTimeoutMs,
+    runItem(p, writer) {
       // 计划期的 refused 只是「预告」；真正能不能过由写侧在同一条解析里再判一次，
       // 否则 dry-run 的拒绝会被烤进计划里，锁内的实况变化也传不进去。
       // 但 ide 必须原样带进去：同 app 校验是硬口径，apply 期不能因为参数没透传就放行跨 IDE 层。
@@ -185,13 +219,11 @@ export function executeSwitch(ctx, plan, { apply = false, onlyImported = false, 
       try {
         res = writer.switchAccount(ctx, { targetId: p.id, account, ide: plan.ide ?? null, onlyImported });
       } catch (err) {
-        results.push({ ...p, executed: true, ok: false, error: String(err?.message ?? err) });
-        continue;
+        return { ...p, executed: true, ok: false, error: String(err?.message ?? err) };
       }
       const warnings = [...(p.warnings ?? []), ...(res?.warnings ?? [])].filter((w, i, a) => a.indexOf(w) === i);
       if (!res?.ok) {
-        results.push({ ...p, ...res, executed: true, ok: false, error: res?.error ?? 'switch-failed', warnings, backup: res?.backup ?? null });
-        continue;
+        return { ...p, ...res, executed: true, ok: false, error: res?.error ?? 'switch-failed', warnings, backup: res?.backup ?? null };
       }
       // 回读校验：归属必须真的变成目标账号（dry-run 说的和落盘做的同一口径）
       const after = listSessions(plan.variant, ctx, {}).sessions?.find((s) => String(s.id) === p.id);
@@ -200,7 +232,7 @@ export function executeSwitch(ctx, plan, { apply = false, onlyImported = false, 
         ? true
         : String(landed ?? '') === String(account.id);
       const verified = accountVerified && res.spaceVerified !== false;
-      results.push({
+      return {
         ...p,
         ...res,
         executed: true,
@@ -214,12 +246,150 @@ export function executeSwitch(ctx, plan, { apply = false, onlyImported = false, 
           copies: after?.copies?.length ?? null,
           ...(res.spaceId !== undefined ? { spaceId: res.spaceId } : {}),
         },
-      });
-    }
-  } finally {
-    lk?.release();
+      };
+    },
+  });
+}
+
+/**
+ * 切换 Provider 计划阶段（只读），与 switch-account 完全正交。
+ */
+export function planSwitchProvider(ctx, { variant, variants = null, ids = [], provider = null } = {}) {
+  const list = normalizeVariants(variant, variants);
+  if (list.length > 1) {
+    return {
+      variant: list.join(','),
+      providerModel: null,
+      evidence: null,
+      column: null,
+      supported: false,
+      targetProvider: provider ? String(provider).trim() : null,
+      items: [],
+      notes: [],
+      fatal: `cross-app-refused: switch-provider 一次只作用于同一个 app（给了 ${list.join(', ')}）`,
+    };
   }
-  return results;
+  variant = list[0];
+  const model = providerModelOf(variant);
+  const target = typeof provider === 'string' && provider.trim() ? provider.trim() : null;
+  const plan = {
+    variant,
+    providerModel: model.kind,
+    evidence: model.evidence,
+    column: model.column ?? null,
+    supported: model.kind === PROVIDER_PARTITION,
+    targetProvider: target,
+    items: [],
+    notes: [],
+  };
+  if (!target) {
+    plan.fatal = 'provider-required: 必须用 --provider <id> 指明目标 provider（可用 providers 命令查看）';
+    return plan;
+  }
+  if (!plan.supported) {
+    plan.fatal = `switch-unsupported: ${variant} 的 provider 模型是 ${model.kind} —— ${model.evidence}`;
+    return plan;
+  }
+  const writer = getWriter(variant);
+  if (!writer) {
+    plan.fatal = `writer-not-implemented: ${variant} 没有写侧实现`;
+    return plan;
+  }
+  if (typeof writer.switchProvider !== 'function') {
+    plan.fatal = `switch-not-implemented: ${variant} 的 writer 没有 switchProvider`;
+    return plan;
+  }
+  const can = writer.canWrite?.(ctx) ?? { ok: true };
+  if (can.ok === false) {
+    plan.fatal = `cannot-write: ${can.reason}`;
+    return plan;
+  }
+
+  const lp = typeof writer.listProviders === 'function' ? writer.listProviders(ctx) : null;
+  if (lp?.warnings?.length) plan.notes.push(...lp.warnings);
+  if (lp?.error) plan.notes.push(`list-providers: ${lp.error}`);
+
+  const r = listSessions(variant, ctx, {});
+  const byId = new Map((r.sessions ?? []).map((s) => [String(s.id), s]));
+  for (const id of ids.map(String)) {
+    const s = byId.get(id);
+    const item = {
+      variant,
+      id,
+      title: s?.title ?? '',
+      cwd: s?.cwd ?? '',
+      fromProvider: s?.provider ?? null,
+      toProvider: target,
+      imported: !!s?.provenance,
+      action: 'switch',
+      warnings: [],
+    };
+    const pv = typeof writer.switchProviderPreview === 'function'
+      ? writer.switchProviderPreview(ctx, { targetId: id, provider: target })
+      : null;
+    if (!s && (!pv || pv.action === 'not-found' || !pv.ok)) {
+      item.action = pv?.action === 'refused' ? 'refused' : 'error';
+      item.error = pv?.error ?? 'not-found: 该变体的列表里没有这条会话（id 写错 / 被过滤条件挡掉 / 宿主已删除）';
+      if (pv?.warnings?.length) item.warnings.push(...pv.warnings);
+      plan.items.push(item);
+      continue;
+    }
+    if (pv) {
+      if (pv.ok) {
+        item.action = pv.action === 'already' ? 'already' : 'switch';
+        item.fromProvider = pv.sourceProvider ?? item.fromProvider;
+        item.warnings.push(...(pv.warnings ?? []));
+      } else {
+        item.action = pv.action === 'not-found' ? 'error' : 'refused';
+        item.error = pv.error;
+        item.warnings.push(...(pv.warnings ?? []));
+      }
+    } else if (String(item.fromProvider ?? '') === target) {
+      item.action = 'already';
+      item.warnings.push('already-target-provider: 现挂载的 model_provider 已是目标值，未做任何改动');
+    }
+    plan.items.push(item);
+  }
+  return plan;
+}
+
+/**
+ * 切换 Provider 执行阶段。默认 dry-run；--apply 在目标跨进程锁内改写挂载并回读校验。
+ */
+export function executeSwitchProvider(ctx, plan, { apply = false, onlyImported = false, lock = true, lockTimeoutMs = 30000 } = {}) {
+  return executeLockedBatch(ctx, plan, {
+    apply,
+    lock,
+    lockTimeoutMs,
+    runItem(p, writer) {
+      let res;
+      try {
+        res = writer.switchProvider(ctx, { targetId: p.id, provider: plan.targetProvider, onlyImported });
+      } catch (err) {
+        return { ...p, executed: true, ok: false, error: String(err?.message ?? err) };
+      }
+      const warnings = [...(p.warnings ?? []), ...(res?.warnings ?? [])].filter((w, i, a) => a.indexOf(w) === i);
+      if (!res?.ok) {
+        return { ...p, ...res, executed: true, ok: false, error: res?.error ?? 'switch-provider-failed', warnings, backup: res?.backup ?? null };
+      }
+      const after = listSessions(plan.variant, ctx, {}).sessions?.find((s) => String(s.id) === p.id);
+      const landed = after?.provider ?? null;
+      const verified = String(landed ?? '') === String(plan.targetProvider);
+      return {
+        ...p,
+        ...res,
+        executed: true,
+        ok: true,
+        warnings,
+        verify: {
+          ok: verified,
+          from: p.fromProvider,
+          to: plan.targetProvider,
+          readBack: landed,
+        },
+      };
+    },
+  });
 }
 
 export function summarizeSwitch(results) {

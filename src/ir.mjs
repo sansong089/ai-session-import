@@ -26,6 +26,7 @@ export function makeSession({
   createdAt = 0,
   updatedAt = 0,
   model = null,
+  mode = null,
   origin = null,
   scope = null,
   account = null,
@@ -44,6 +45,7 @@ export function makeSession({
     createdAt,
     updatedAt: updatedAt || createdAt,
     model,
+    mode: typeof mode === 'string' && mode.trim() ? mode.trim() : null,
     origin, // {variant, sessionId} | null（null = 原生会话）
     scope, // 'project' | 'none' | null（null = reader 没给信号，由 placement 按目录猜）
     account, // {variant, id, name?, orgId?} | null —— 只作展示与写侧归属，读侧绝不按它过滤

@@ -7,7 +7,7 @@
 //   - 剥离源账号与本机绝对存储路径，保留可移植 IR、compact 语义位与项目归类信号。
 import fs from 'node:fs';
 import path from 'node:path';
-import { ensureDir, isDir, isFile, cmpPath, writeFileAtomic, nowMs } from './util.mjs';
+import { ensureDir, isDir, isFile, cmpPath, writeFileAtomic, nowMs, isDeviceMetaKey, stripDeviceMeta } from './util.mjs';
 import {
   ItemKind,
   makeSession,
@@ -138,8 +138,8 @@ function sanitizePortableMeta(meta) {
   if (!meta || typeof meta !== 'object') return {};
   const out = {};
   for (const [k, v] of Object.entries(meta)) {
-    if (LOCAL_META_KEYS.has(k) || k === 'account' || v === undefined) continue;
-    out[k] = JSON.parse(JSON.stringify(v));
+    if (LOCAL_META_KEYS.has(k) || k === 'account' || isDeviceMetaKey(k) || v === undefined) continue;
+    out[k] = stripDeviceMeta(JSON.parse(JSON.stringify(v)));
   }
   return out;
 }
@@ -174,6 +174,7 @@ function bundleToSummary(bundle, file, ctx) {
     turns: s.turns.length,
     turnsApprox: false,
     model: s.model ?? null,
+    mode: typeof s.mode === 'string' && s.mode.trim() ? s.mode.trim() : null,
     provenance: bundle.provenance,
     sourcePath: file,
     fork: bundle.fork ?? null,
@@ -201,6 +202,7 @@ function bundleToIR(bundle, file, ctx) {
     createdAt: Number(s.createdAt) || 0,
     updatedAt: Number(s.updatedAt) || 0,
     model: s.model ?? null,
+    mode: typeof s.mode === 'string' && s.mode.trim() ? s.mode.trim() : null,
     origin: bundle.provenance.origin,
     scope: s.scope === 'project' || s.scope === 'none' ? s.scope : null,
     account: null,
@@ -424,6 +426,7 @@ function buildBundlePayload({ session, bundleId, provenance, turns, forkMeta = n
       createdAt,
       updatedAt,
       model: session.model ?? existing?.session?.model ?? null,
+      mode: session.mode ?? existing?.session?.mode ?? null,
       turns: portableTurns,
       meta: sanitizePortableMeta(session.meta),
     },

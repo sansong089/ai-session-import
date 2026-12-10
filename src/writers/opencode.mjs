@@ -23,6 +23,7 @@ import { isFile } from '../util.mjs';
 import { compactionInjectionKind, compactionSummaryText } from '../text.mjs';
 import { roleRoots } from '../roots.mjs';
 import { makeTitleSyncer } from './title-slots.mjs';
+import { targetModeFor } from '../modes.mjs';
 
 function dbFile(ctx) {
   const hit = firstExisting(roleRoots('opencode', ctx, 'db').filter((x) => x.kind === 'file'));
@@ -41,7 +42,7 @@ function dbFile(ctx) {
 function assistantMeta(session, modelRef) {
   const ref = modelRef && typeof modelRef.id === 'string' && modelRef.id ? modelRef : null;
   return {
-    agent: String(session?.meta?.agent ?? '').trim() || 'build',
+    agent: targetModeFor('opencode', session),
     model: ref
       ? { ...ref }
       : { id: String(session?.model ?? '').trim() || 'unknown', providerID: 'opencode' },
@@ -1137,7 +1138,7 @@ export const opencodeWriter = {
           ['title', session.title || 'imported session'],
           ['version', version],
           ['metadata', metadata ? JSON.stringify(metadata) : null],
-          ['agent', 'build'],
+          ['agent', targetModeFor('opencode', session)],
           // Model.Ref 要带真实 provider（opencode）+ variant：占位 provider 会让
           // 上游 sameProvider/sameModel 判 false，导入历史的 reasoning 被降级丢弃。
           ['model', modelRef ? JSON.stringify(modelRef) : null],

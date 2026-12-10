@@ -53,9 +53,12 @@ test('每个子命令的合法开关都能用（不误伤现有用法）', () =>
   const home = tmpRoot('known-flags');
   mkClaude(home, 's-one', '第一条');
   const cases = [
+    ['accounts', ['--into', 'codex']],
+    ['providers', ['--into', 'codex']],
     ['list', ['--from', 'claude', '--since', '7d', '--until', '2030-01-01', '--project', 'w', '--limit', '5']],
     ['status', ['--from', 'claude', '--into', 'pi', '--id', 's-one', '--include-empty', '--include-subagents', '--include-degraded']],
-    ['import', ['--from', 'claude', '--into', 'pi', '--dry-run', '--cwd', 'D:/x', '--placement', 'cwd', '--account', 'u1', '--lock-timeout', '1000', '--no-lock']],
+    ['import', ['--from', 'claude', '--into', 'pi', '--dry-run', '--cwd', 'D:/x', '--placement', 'cwd', '--account', 'u1', '--ide', 'VSCode', '--provider', 'openai', '--lock-timeout', '1000', '--no-lock']],
+    ['switch-provider', ['--into', 'codex', '--id', 's-one', '--provider', 'openai', '--only-imported', '--dry-run', '--lock-timeout', '1000', '--no-lock']],
     ['verify', ['--into', 'claude', 's-one', '--expect', 'claude:s-one', '--mode', 'create', '--strict']],
     ['install', ['--dry-run', '--no-bridge']],
     ['uninstall', ['--dry-run', '--purge']],

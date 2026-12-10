@@ -10,7 +10,8 @@ import { listSessions, readSession, getReader } from './readers/index.mjs';
 import { planImport, executePlan, summarizeResults } from './import.mjs';
 import { WRITABLE_VARIANTS, hasWriter, getWriter } from './writers/index.mjs';
 import { describeAccounts } from './accounts.mjs';
-import { planSwitch, executeSwitch } from './switch.mjs';
+import { describeProviders } from './providers.mjs';
+import { planSwitch, executeSwitch, planSwitchProvider, executeSwitchProvider } from './switch.mjs';
 import { verifyImported } from './verify.mjs';
 import { installSkill, uninstallSkill } from './installer.mjs';
 import { parseDataRoots, rootSummary, resolveRoot, detectInstalled, probeStats } from './roots.mjs';
@@ -145,14 +146,16 @@ const FLAGS = {
   selftest: [],
   detect: ['data-root', 'trace-entry'],
   accounts: ['into', 'data-root', 'trace-entry'],
+  providers: ['into', 'data-root', 'trace-entry'],
   list: ['from', 'from-dir', 'origin', 'since', 'until', 'project', 'limit', 'id', 'include-subagents', 'include-empty', 'data-root'],
   show: ['from', 'from-dir', 'data-root'],
   status: ['from', 'from-dir', 'origin', 'into', 'since', 'until', 'project', 'limit', 'id', 'include-subagents', 'include-empty', 'include-degraded', 'data-root', 'trace-entry'],
-  import: ['from', 'from-dir', 'origin', 'into', 'since', 'until', 'project', 'limit', 'id', 'include-subagents', 'include-empty', 'include-degraded', 'cwd', 'account', 'placement', 'apply', 'dry-run', 'force', 'no-lock', 'lock-timeout', 'data-root', 'trace-entry', 'allow-family-duplicate'],
+  import: ['from', 'from-dir', 'origin', 'into', 'since', 'until', 'project', 'limit', 'id', 'include-subagents', 'include-empty', 'include-degraded', 'cwd', 'account', 'ide', 'provider', 'placement', 'apply', 'dry-run', 'force', 'no-lock', 'lock-timeout', 'data-root', 'trace-entry', 'allow-family-duplicate'],
   export: ['to', 'from', 'since', 'until', 'project', 'limit', 'id', 'include-subagents', 'include-empty', 'include-degraded', 'include-archived', 'markdown', 'apply', 'dry-run', 'force', 'no-lock', 'lock-timeout', 'data-root'],
   // 切账号是「同一个 app 内部换挂载」：不给 --keep-source（复制会造出第二份会话）、
   // 不给 --force（覆盖会毁掉目标账号那份历史）、不给 --cwd（换项目不是换账号，且会改写正文）。
   'switch-account': ['into', 'id', 'account', 'ide', 'only-imported', 'apply', 'dry-run', 'no-lock', 'lock-timeout', 'data-root', 'trace-entry'],
+  'switch-provider': ['into', 'id', 'provider', 'only-imported', 'apply', 'dry-run', 'no-lock', 'lock-timeout', 'data-root', 'trace-entry'],
   verify: ['into', 'expect', 'expect-dir', 'mode', 'strict', 'data-root', 'trace-entry'],
   repair: ['into', 'id', 'apply', 'dry-run', 'data-root'],
   // install / uninstall 也会调 ctxFromArgs（那里读 --data-root），白名单漏了它就会
@@ -340,6 +343,9 @@ function cmdList(args, asJson) {
         createdAt: s.createdAt,
         updatedAt: s.updatedAt,
         turns: s.turns,
+        model: s.model ?? null,
+        mode: s.mode ?? null,
+        ...(s.provider ? { provider: s.provider } : {}),
         // 采样得到的轮数是近似值（dsh 读到截断、minimax 走采样）：不透出的话
         // 调用方会把「0 轮」当成真的空会话，而它其实只是没读完
         turnsApprox: !!s.turnsApprox,
@@ -440,6 +446,8 @@ function cmdShow(args, asJson) {
       turnsApprox: !!s.turnsApprox,
       placed: s.placed ? { directory: s.placed.directory ?? null, scope: s.placed.scope ?? null, from: s.placed.from ?? null } : null,
       model: s.model,
+      mode: s.mode ?? null,
+      ...(s.meta?.modelProvider ? { provider: s.meta.modelProvider } : {}),
       origin: s.origin,
       chain: s.chain,
       turns: s.turns.map((t) => ({
@@ -615,6 +623,8 @@ function cmdImport(args, asJson) {
       includeDegraded: args.includes('--include-degraded'),
       cwd: getFlag(args, 'cwd') || undefined,
       account: getFlag(args, 'account') || undefined,
+      ide: getFlag(args, 'ide') || undefined,
+      provider: getFlag(args, 'provider') || undefined,
       allowFamilyDuplicate: args.includes('--allow-family-duplicate'),
       placement: (() => {
         const p = getFlag(args, 'placement') || 'auto';
@@ -1020,6 +1030,46 @@ function cmdAccounts(args, asJson) {
   return EXIT.OK;
 }
 
+/** Provider / Runtime 发现：逐变体报告 provider 模型（partition / fixed / none）与本机实测分布 */
+function cmdProviders(args, asJson) {
+  const intoRaw = parseList(getFlag(args, 'into'));
+  const check = validateVariants(intoRaw, '--into');
+  if (!check.ok) {
+    out({ ok: false, ...check }, asJson);
+    return EXIT.USAGE;
+  }
+  const ctx = ctxFromArgs(args);
+  const variants = intoRaw.length > 0 ? intoRaw : detectInstalled(ctx);
+  const rows = variants.map((v) => describeProviders(v, ctx, { getWriter }));
+  if (asJson) {
+    out({ ok: true, command: 'providers', host: detectHost(ctx, { entry: true }), variants: rows }, true);
+    return EXIT.OK;
+  }
+  process.stdout.write(`探测范围：${variants.length} 个变体${intoRaw.length ? '' : '（本机已安装）'}\n`);
+  for (const r of rows) {
+    process.stdout.write(`\n${r.variant}  [${r.providerModel}]\n`);
+    if (r.current) process.stdout.write(`  当前活跃：${r.current.id} [${r.current.source ?? '实测'}]\n`);
+    if (r.configured?.length) process.stdout.write(`  配置声明：${r.configured.join(', ')}\n`);
+    if (r.providers.length) {
+      for (const p of r.providers) {
+        const bits = [p.threads != null && `${p.threads} 线程`, p.configured && '已配置', p.isCurrent && '当前活跃', p.fixed && '固定'].filter(Boolean).join(' ');
+        process.stdout.write(`  - ${p.id}${bits ? `  ${bits}` : ''}\n`);
+      }
+    }
+    for (const n of r.notes) process.stdout.write(`  ! ${n}\n`);
+    if (r.providerModel !== 'partition') process.stdout.write(`  依据：${r.evidence}\n`);
+  }
+  process.stdout.write('\n支持 switch-provider（partition）：\n  ' + rows.filter((r) => r.providerModel === 'partition').map((r) => r.variant).join(', ') + '\n');
+  return EXIT.OK;
+}
+
+function switchExitCode(results, apply) {
+  const failed = results.filter((r) => r.executed && !r.ok).length + results.filter((r) => r.ok === false && !r.executed && !r.dryRun).length;
+  return failed > 0
+    ? (apply ? EXIT.WRITE : EXIT.USAGE)
+    : (apply && !results.some((r) => r.executed && r.ok) ? EXIT.NOOP : EXIT.OK);
+}
+
 /** 把已存在的会话换到另一个账号（按 id 点名；默认 dry-run）。只在同一个 app 内部换挂载。 */
 function cmdSwitchAccount(args, asJson) {
   const intoRaw = parseList(getFlag(args, 'into'));
@@ -1060,11 +1110,6 @@ function cmdSwitchAccount(args, asJson) {
   const plans = [planSwitch(ctx, { variants, ids, account: opts.account, ide: opts.ide })];
   const results = plans.flatMap((plan) => executeSwitch(ctx, plan, { apply: opts.apply, onlyImported: opts.onlyImported, lock: opts.lock, lockTimeoutMs: opts.lockTimeoutMs }));
   const failed = results.filter((r) => r.executed && !r.ok).length + results.filter((r) => r.ok === false && !r.executed && !r.dryRun).length;
-  // 与 import 同一口径：--apply 了却一条都没写成 → NOOP(3)。
-  // 原来这里返回 0，脚本分不清「切完了」和「一条都没匹配上」。
-  const switchExit = () => (failed > 0
-    ? (apply ? EXIT.WRITE : EXIT.USAGE)
-    : (apply && !results.some((r) => r.executed && r.ok) ? EXIT.NOOP : EXIT.OK));
 
   if (asJson) {
     out({
@@ -1075,7 +1120,7 @@ function cmdSwitchAccount(args, asJson) {
       plans: plans.map((p) => ({ variant: p.variant, accountModel: p.accountModel, supported: p.supported, evidence: p.evidence, fields: p.fields, projectScoped: p.projectScoped, hint: p.hint, fatal: p.fatal ?? null, notes: p.notes, items: p.items })),
       results,
     }, true);
-    return switchExit();
+    return switchExitCode(results, apply);
   }
 
   for (const p of plans) {
@@ -1093,7 +1138,71 @@ function cmdSwitchAccount(args, asJson) {
     if (r.backup) process.stdout.write(`       备份：${r.backup}\n`);
   }
   if (!apply) process.stdout.write('(dry-run；加 --apply 实际改归属)\n');
-  return switchExit();
+  return switchExitCode(results, apply);
+}
+
+/** 把已存在的会话换到另一个 model_provider（按 id 点名；默认 dry-run，与 switch-account 正交）。 */
+function cmdSwitchProvider(args, asJson) {
+  const intoRaw = parseList(getFlag(args, 'into'));
+  const check = validateVariants(intoRaw, '--into');
+  if (!check.ok) {
+    out({ ok: false, ...check }, asJson);
+    return EXIT.USAGE;
+  }
+  const ctx = ctxFromArgs(args);
+  const host = detectHost(ctx, { entry: true });
+  const variants = intoRaw.length > 0 ? intoRaw : hostTargets(host);
+  const ids = parseList(getFlag(args, 'id'));
+  const provider = getFlag(args, 'provider');
+  if (variants.length === 0) {
+    const why = hostHint(host);
+    out({ ok: false, error: `usage: switch-provider --into <variant> --id <会话id,...> --provider <目标provider> [--apply]   （--into 省略时用当前宿主）${why ? `\n${why}` : ''}`, host }, asJson);
+    return EXIT.USAGE;
+  }
+  if (ids.length === 0) {
+    out({ ok: false, error: 'switch-provider 必须用 --id <会话id,...> 点名（批量改挂载请逐条确认；可先用 list 查 id）' }, asJson);
+    return EXIT.USAGE;
+  }
+  if (!provider) {
+    out({ ok: false, error: 'switch-provider 必须用 --provider <目标provider> 指明去哪；可选项用 providers 命令查' }, asJson);
+    return EXIT.USAGE;
+  }
+  const apply = args.includes('--apply') && !args.includes('--dry-run');
+  const onlyImported = args.includes('--only-imported');
+  const lock = !args.includes('--no-lock');
+  const lockTimeoutMs = Number(getFlag(args, 'lock-timeout')) || 30000;
+
+  const plans = [planSwitchProvider(ctx, { variants, ids, provider })];
+  const results = plans.flatMap((plan) => executeSwitchProvider(ctx, plan, { apply, onlyImported, lock, lockTimeoutMs }));
+  const failed = results.filter((r) => r.executed && !r.ok).length + results.filter((r) => r.ok === false && !r.executed && !r.dryRun).length;
+
+  if (asJson) {
+    out({
+      ok: failed === 0,
+      command: 'switch-provider',
+      apply,
+      host,
+      plans: plans.map((p) => ({ variant: p.variant, providerModel: p.providerModel, supported: p.supported, evidence: p.evidence, column: p.column, fatal: p.fatal ?? null, notes: p.notes, items: p.items })),
+      results,
+    }, true);
+    return switchExitCode(results, apply);
+  }
+
+  for (const p of plans) {
+    process.stdout.write(`${p.variant} [provider模型 ${p.providerModel}] → 目标 provider ${p.targetProvider}\n`);
+    if (p.fatal) process.stdout.write(`  不可切：${p.fatal}\n`);
+    for (const n of p.notes ?? []) process.stdout.write(`  ! ${n}\n`);
+  }
+  for (const r of results) {
+    if (r.fatal) continue;
+    const tag = r.executed ? (r.ok ? 'ok  ' : 'FAIL') : r.dryRun ? '计划' : r.ok === false ? '拒绝' : '-- ';
+    process.stdout.write(`  ${tag} ${r.variant}:${String(r.id).slice(0, 32)}  ${r.fromProvider ?? '(空)'} → ${r.toProvider}${r.error ? `  ${r.error}` : ''}\n`);
+    for (const w of r.warnings ?? []) process.stdout.write(`       ! ${w}\n`);
+    if (r.verify) process.stdout.write(`       回读：${r.verify.ok ? '一致' : `不一致（读回 ${r.verify.readBack ?? '无'}）`}\n`);
+    if (r.backup) process.stdout.write(`       备份：${r.backup}\n`);
+  }
+  if (!apply) process.stdout.write('(dry-run；加 --apply 实际改挂载)\n');
+  return switchExitCode(results, apply);
 }
 
 
@@ -1145,13 +1254,14 @@ const HELP = `ai-session-import — 通用 AI coding agent 会话导入
   ai-session-import selftest [--json]                      环境与核心逻辑自检
   ai-session-import detect [--json]                        探测本机已安装 agent / 当前宿主
   ai-session-import accounts [--into a,b|auto] [--json]     列出各宿主的账号模型与本机实测到的账号（只读）
+  ai-session-import providers [--into a,b|auto] [--json]    列出各宿主的 provider 模型与本机活跃配置（只读）
   ai-session-import list [--from a,b|auto | --from-dir <目录> [--origin a,b]] [--since 7d] [--until 2026-10-01]
          [--project substr] [--limit N] [--json]      列出源会话（--from 省略 = 全部变体）
   ai-session-import show (--from <variant> | --from-dir <目录>) <id> [--json]    查看单个会话（IR）
   ai-session-import status [--from a,b|auto | --from-dir <目录> [--origin a,b]] [--into c,d] [--since/--until/--project/--limit/--id]
          [--json]                                     只读预告（--from 省略 = 全部变体）
   ai-session-import import [--from a,b|auto | --from-dir <目录> [--origin a,b]] [--into c,d] [--since/--until/--project/--limit/--id]
-         [--cwd <目录>] [--account <id>] [--placement auto|project|bucket|cwd]
+         [--cwd <目录>] [--account <id>] [--ide <CodeBuddyIDE|VSCode>] [--provider <id>] [--placement auto|project|bucket|cwd]
          [--apply] [--dry-run] [--force] [--allow-family-duplicate]
          [--lock-timeout <ms>] [--no-lock] [--json]    导入（--from 省略 = 全部变体；默认 dry-run）
   ai-session-import export --to <目录> [--from a,b|auto] [--since/--until/--project/--limit/--id]
@@ -1163,6 +1273,9 @@ const HELP = `ai-session-import — 通用 AI coding agent 会话导入
          [--apply] [--dry-run] [--no-lock] [--lock-timeout <ms>] [--json]
                                                     同一个 app 内把一条已存在的会话换挂到另一个账号
                                                     （按 id 点名，默认 dry-run；只 move 不 copy，不改会话历史正文）
+  ai-session-import switch-provider --into <variant> --id <会话id,...> --provider <目标provider>
+         [--only-imported] [--apply] [--dry-run] [--no-lock] [--lock-timeout <ms>] [--json]
+                                                    同一个 app 内改一条会话的 model_provider 挂载（与切账号正交，默认 dry-run）
   ai-session-import install [--host a,b] [--dry-run] [--force] [--root PATH]
   ai-session-import uninstall [--purge]
 
@@ -1205,8 +1318,12 @@ export function main(argv = process.argv.slice(2)) {
       return cmdDetect(args.slice(1), asJson);
     case 'accounts':
       return cmdAccounts(args.slice(1), asJson);
+    case 'providers':
+      return cmdProviders(args.slice(1), asJson);
     case 'switch-account':
       return cmdSwitchAccount(args.slice(1), asJson);
+    case 'switch-provider':
+      return cmdSwitchProvider(args.slice(1), asJson);
     case 'list':
       return cmdList(args.slice(1), asJson);
     case 'show':
@@ -1236,7 +1353,7 @@ export function main(argv = process.argv.slice(2)) {
       process.stdout.write('0.1.0\n');
       return EXIT.OK;
     default:
-      out({ ok: false, error: `未知命令: ${cmd}`, known: ['selftest', 'detect', 'accounts', 'list', 'show', 'status', 'import', 'export', 'switch-account', 'verify', 'install', 'uninstall', 'help'] }, asJson);
+      out({ ok: false, error: `未知命令: ${cmd}`, known: ['selftest', 'detect', 'accounts', 'providers', 'list', 'show', 'status', 'import', 'export', 'switch-account', 'switch-provider', 'verify', 'install', 'uninstall', 'help'] }, asJson);
       return EXIT.USAGE;
   }
 }

@@ -318,3 +318,35 @@ test('Codex：accounts 报当前登录来自 auth.json，creator 为 NULL 的行
   assert.ok(rows.some((r) => !r.account), '没有 creator 的行仍要列出来（读侧绝不按账号过滤）');
   assert.equal(ACCOUNT_MODEL.codex.kind, 'partition');
 });
+
+test('WorkBuddy：仅支持本地会话（排除 transport=cloud，保留 deleted_at=-1，云端切账号报 cloud-session-unsupported）', () => {
+  const root = tmpHome('wb-local-only');
+  const file = makeWbDb(root, {
+    rows: [
+      { id: 'local-sentinel', user_id: OLD_UID, deleted_at: -1 },
+      { id: 'cloud-sentinel', user_id: OLD_UID, deleted_at: -1 },
+    ],
+  });
+  const db = new DatabaseSync(file);
+  db.prepare("UPDATE sessions SET transport = 'cloud' WHERE id = 'cloud-sentinel'").run();
+  db.close();
+  wbBody(root, 'local-sentinel', { ours: true });
+  wbBody(root, 'cloud-sentinel', { ours: true });
+  wbSnapshot(root, NEW_UID);
+
+  const ctx = ctxFor(root);
+  const listed = listSessions('workbuddy-cn', ctx, {}).sessions;
+  const localRow = listed.find((s) => s.id === 'local-sentinel');
+  assert.ok(localRow, 'deleted_at=-1 的 local 会话必须视作活跃且列出');
+  assert.equal(localRow.archived, false, 'deleted_at=-1 是宿主未删除哨兵，不能判为 archived');
+  assert.equal(listed.some((s) => s.id === 'cloud-sentinel'), false, 'transport=cloud 必须从本地列表排除');
+
+  const cloudSwitch = run(root, { id: 'cloud-sentinel', account: NEW_UID });
+  assert.equal(cloudSwitch.results[0].ok, false);
+  assert.match(String(cloudSwitch.results[0].error), /cloud-session-unsupported/, '云端行即使带 deleted_at=-1 也应报 cloud-session-unsupported，不能误报 row-deleted');
+  assert.equal(wbRow(file, 'cloud-sentinel').user_id, OLD_UID);
+
+  const localSwitch = run(root, { id: 'local-sentinel', account: NEW_UID });
+  assert.equal(localSwitch.results[0].ok, true, JSON.stringify(localSwitch.results[0]));
+  assert.equal(wbRow(file, 'local-sentinel').user_id, NEW_UID);
+});

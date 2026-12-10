@@ -23,6 +23,8 @@ import { newNodeId, isoOf, dateSegments, readJsonlFile, writeJsonlFile, appendJs
 import { makeTitleSyncer } from './title-slots.mjs';
 import { compactionSummaryText } from '../text.mjs';
 import { fitTitleFor } from '../titles.mjs';
+import { currentProvider, configuredProviders } from '../providers.mjs';
+import { targetModeFor } from '../modes.mjs';
 
 function sessionsRoot(ctx) {
   // 按 role 取，不再依赖「声明顺序第一个 dir」——归档目录也是 dir
@@ -65,6 +67,121 @@ function normalizeAccount(account) {
   if (!account) return {};
   const accountId = typeof account === 'string' ? null : account.accountId ? String(account.accountId) : null;
   return { userId: accountIdOf(account), accountId };
+}
+
+/**
+ * 写侧 model_provider 取值顺序：
+ *   显式 --provider → <CODEX_HOME>/config.toml 顶层 model_provider（存在但缺键默认 'openai'）→ 缺失 config.toml 时兜底 'custom'
+ */
+function resolveCodexProvider(ctx, provider = null) {
+  if (typeof provider === 'string' && provider.trim()) return provider.trim();
+  const cur = currentProvider('codex', ctx);
+  return cur?.id || 'custom';
+}
+
+function isCodexImportedFile(file) {
+  if (!file) return false;
+  const parsed = readTargetLines(file);
+  if (parsed?.lines?.some((l) => l.type === PROVENANCE_LINE_TYPE || l['session-sync'] || l?.meta?.['session-sync'])) {
+    return true;
+  }
+  return Boolean(readSidecarProvenance(file));
+}
+
+function inspectProviderTarget(ctx, { targetId, provider, onlyImported = false } = {}) {
+  const warnings = [];
+  const targetProvider = typeof provider === 'string' ? provider.trim() : '';
+  if (!targetProvider) {
+    return {
+      ok: false,
+      action: 'refused',
+      error: 'provider-required: 必须用 --provider <id> 指明目标 model_provider（例如 openai / custom）',
+      warnings,
+    };
+  }
+  const id = String(targetId);
+  const dbFile = threadsDbFile(ctx);
+  if (!dbFile) {
+    return {
+      ok: false,
+      action: 'refused',
+      error: 'threads-db-absent: 找不到 state_<N>.sqlite —— model_provider 就登记在这张库的 threads 行里，没有它就没有挂载可换（不改 rollout 历史正文）',
+      warnings,
+    };
+  }
+  const root = sessionsRoot(ctx);
+  const file = root ? findExistingByTargetId(root, id) : null;
+  let db;
+  try {
+    db = new DatabaseSync(dbFile);
+    db.exec('PRAGMA busy_timeout = 15000');
+    const cols = tableColumns(db, 'threads');
+    if (!cols.includes('model_provider')) {
+      return {
+        ok: false,
+        action: 'refused',
+        error: 'threads-model-provider-column-absent: 线程库没有 model_provider 列，无法切换 provider 挂载',
+        warnings,
+      };
+    }
+    const row = db.prepare('SELECT id, model_provider FROM threads WHERE id = ?').get(id);
+    if (!row) {
+      return {
+        ok: false,
+        action: 'not-found',
+        error: `mount-row-absent: 线程库里没有 ${id} 这一行（rollout 与库本就可能不同步）；没有挂载可换，且不改 rollout 历史正文`,
+        warnings,
+      };
+    }
+    const beforeProvider = row.model_provider != null && String(row.model_provider).trim()
+      ? String(row.model_provider).trim()
+      : null;
+    if (onlyImported && !isCodexImportedFile(file)) {
+      return {
+        ok: false,
+        action: 'refused',
+        error: 'not-imported-row: 该会话没有 session-sync 标记，--only-imported 下不改宿主原生行',
+        sourceProvider: beforeProvider,
+        targetProvider,
+        warnings,
+      };
+    }
+    if (beforeProvider === targetProvider) {
+      return {
+        ok: true,
+        action: 'already',
+        sourceProvider: beforeProvider,
+        targetProvider,
+        path: dbFile,
+        warnings: ['already-target-provider: 现挂载的 model_provider 已是目标值，未做任何改动'],
+      };
+    }
+    if (!beforeProvider) warnings.push('source-provider-empty: 原 threads.model_provider 为空，本次首次写入');
+    else if (!onlyImported) warnings.push(`foreign-switch-authorized: 按点名授权把 ${id} 的 model_provider 从 ${beforeProvider} 改到 ${targetProvider}`);
+
+    const cfgList = configuredProviders('codex', ctx);
+    if (cfgList.length && !cfgList.includes(targetProvider)) {
+      warnings.push(`provider-unconfigured-in-config: config.toml 未声明 "${targetProvider}"（已声明: ${cfgList.join(', ')}），除非切到或补齐对应 [model_providers.${targetProvider}] 否则宿主侧栏可能过滤掉它`);
+    }
+    const cur = currentProvider('codex', ctx);
+    if (cur?.id && cur.id !== targetProvider) {
+      warnings.push(`target-not-current-provider: 当前 config.toml 的 model_provider 是 "${cur.id}"；要在宿主侧栏看到需把 config.toml 切到 "${targetProvider}"`);
+    }
+
+    return {
+      ok: true,
+      action: 'retagged',
+      dbFile,
+      file,
+      sourceProvider: beforeProvider,
+      targetProvider,
+      warnings,
+    };
+  } catch (err) {
+    return { ok: false, action: 'refused', error: `provider-inspect-failed: ${err?.message ?? err}`, warnings };
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
 }
 
 /**
@@ -301,7 +418,7 @@ function firstUserText(session) {
  *
  * 只写 title，**不写 name**（name 是用户手动改名才有的列，代写等于冒充用户改名）。
  */
-function registerThreadRow(ctx, { targetId, session, file, cwd, account, firstUser = firstUserText(session), updateCols = [] }) {
+function registerThreadRow(ctx, { targetId, session, file, cwd, account, provider = null, firstUser = firstUserText(session), updateCols = [] }) {
   const warnings = [];
   const dbFile = threadsDbFile(ctx);
   if (!dbFile) {
@@ -313,6 +430,7 @@ function registerThreadRow(ctx, { targetId, session, file, cwd, account, firstUs
     return warnings;
   }
   const acct = resolveAccount(ctx, account);
+  const modelProvider = resolveCodexProvider(ctx, provider);
   const created = session?.createdAt || Date.now();
   const updated = session?.updatedAt || created;
   const title = fitTitleFor('codex', session?.title).value;
@@ -324,7 +442,7 @@ function registerThreadRow(ctx, { targetId, session, file, cwd, account, firstUs
     created_at: Math.floor(created / 1000),
     updated_at: Math.floor(updated / 1000),
     source: 'vscode',
-    model_provider: 'custom',
+    model_provider: modelProvider,
     // 宿主存 cwd 一律带 \\?\ 长路径前缀（现网原生行实测形态）
     cwd: ctx.platform === 'win32' && directory && !directory.startsWith(pathPrefix) ? pathPrefix + directory : directory,
     sandbox_policy: '{"type":"read-only"}',
@@ -471,9 +589,10 @@ function messageText(payload) {
 }
 
 // Legacy history replays text from event_msg, while the sync reader consumes response_item.
-function withLegacyReplay(lines) {
+function withLegacyReplay(lines, opts = {}) {
   const out = [];
   let turn;
+  const modeKind = opts.collaborationModeKind || 'default';
   const event = (timestamp, payload) => out.push({ timestamp, type: 'event_msg', payload });
   const closeTurn = () => {
     if (!turn) return;
@@ -498,7 +617,7 @@ function withLegacyReplay(lines) {
       turn = { id, started: Math.floor(ms / 1000), last: timestamp };
       event(timestamp, {
         type: 'task_started', turn_id: id, root_turn_id: id, started_at: turn.started,
-        collaboration_mode_kind: 'default',
+        collaboration_mode_kind: modeKind,
       });
     }
     out.push(line);
@@ -619,6 +738,7 @@ function buildLines(session, turns, targetId, provenance, opts = {}) {
   if (opts.withHeader) {
     const none = classifyCodexScope(session) === 'none';
     const acct = resolveAccount(opts.ctx, opts.account);
+    const modelProvider = resolveCodexProvider(opts.ctx, opts.provider);
     push(createdAt, 'session_meta', {
       session_id: targetId,
       id: targetId,
@@ -628,6 +748,7 @@ function buildLines(session, turns, targetId, provenance, opts = {}) {
       runtime_workspace_roots: [none ? resolveRoot('codex', opts.ctx).bucketRoot.path : cwd],
       // 这两个字段是宿主的准入条件，缺任一就判 invalid_session_metadata（整条会话不可见）
       ...HOST_SESSION_FIELDS,
+      model_provider: modelProvider,
       ...(acct.userId ? { creator_user_id: acct.userId } : {}),
       ...(acct.accountId ? { creator_account_id: acct.accountId } : {}),
       ...(!none && session.meta?.git ? { git: session.meta.git } : {}),
@@ -645,7 +766,7 @@ function buildLines(session, turns, targetId, provenance, opts = {}) {
     // provenance 必须放顶层：读侧按 line['session-sync'] 取（与其它 JSONL 家一致）
     lines.push({ timestamp: isoOf(session.updatedAt), type: PROVENANCE_LINE_TYPE, 'session-sync': provenance });
   }
-  const replay = opts.replay ? withLegacyReplay(lines) : lines;
+  const replay = opts.replay ? withLegacyReplay(lines, { collaborationModeKind: targetModeFor('codex', session) }) : lines;
   return replay.map((line, index) => ({ ...line, ordinal: (opts.startOrdinal ?? 0) + index }));
 }
 
@@ -741,13 +862,8 @@ export const codexWriter = {
       const before = { creator_user_id: row.creator_user_id ?? null, creator_account_id: row.creator_account_id ?? null };
       const srcId = before.creator_user_id ? String(before.creator_user_id) : null;
 
-      if (onlyImported) {
-        const imported = file
-          ? readTargetLines(file).lines?.some((l) => l.type === PROVENANCE_LINE_TYPE || l['session-sync'] || l?.meta?.['session-sync']) || readSidecarProvenance(file)
-          : readSidecarProvenance(file);
-        if (!imported) {
-          return { ok: false, action: 'refused', error: 'not-imported-row: 该会话没有 session-sync 标记，--only-imported 下不改宿主原生行', sourceAccount: srcId };
-        }
+      if (onlyImported && !isCodexImportedFile(file)) {
+        return { ok: false, action: 'refused', error: 'not-imported-row: 该会话没有 session-sync 标记，--only-imported 下不改宿主原生行', sourceAccount: srcId };
       }
       if (srcId === acct.userId && (!acct.accountId || String(before.creator_account_id ?? '') === acct.accountId)) {
         return { ok: true, action: 'already', sourceAccount: srcId, targetAccount: acct.userId, path: dbFile, warnings };
@@ -787,6 +903,123 @@ export const codexWriter = {
       };
     } catch (err) {
       return { ok: false, action: 'refused', error: `switch-failed: ${err?.message ?? err}` };
+    } finally {
+      try { db?.close(); } catch { /* ignore */ }
+    }
+  },
+
+  /**
+   * 列出 state_<N>.sqlite threads 表里实际分布的 model_provider + config.toml 声明的活跃/可用 provider。
+   */
+  listProviders(ctx, { current, configured } = {}) {
+    const cur = current ?? currentProvider('codex', ctx);
+    const cfgList = configured ?? configuredProviders('codex', ctx);
+    const cfgSet = new Set(cfgList);
+    const warnings = [];
+    if (!cur) warnings.push('config-toml-missing: 找不到 <CODEX_HOME>/config.toml；写侧将兜底使用 "custom"');
+    const dbFile = threadsDbFile(ctx);
+    if (!dbFile) return { ok: false, error: 'threads-db-absent', current: cur, warnings };
+    let db;
+    try {
+      db = new DatabaseSync(dbFile);
+      const cols = tableColumns(db, 'threads');
+      if (!cols.includes('model_provider')) return { ok: false, error: 'threads-model-provider-column-absent', current: cur, warnings };
+      const rows = db.prepare(`
+        SELECT COALESCE(NULLIF(TRIM(model_provider), ''), '(none)') AS mp, COUNT(*) AS n
+        FROM threads GROUP BY mp ORDER BY n DESC
+      `).all();
+      const map = new Map();
+      for (const r of rows) {
+        const id = String(r.mp);
+        map.set(id, {
+          id,
+          threads: Number(r.n),
+          sessions: Number(r.n),
+          isCurrent: !!cur && id === cur.id,
+          configured: cfgSet.has(id),
+        });
+      }
+      for (const id of cfgList) {
+        if (!map.has(id)) {
+          map.set(id, { id, threads: 0, sessions: 0, isCurrent: !!cur && id === cur.id, configured: true });
+        }
+      }
+      return { ok: true, current: cur, configured: cfgList, providers: [...map.values()], warnings };
+    } catch (err) {
+      return { ok: false, error: `list-providers-failed: ${err?.message ?? err}`, current: cur, warnings };
+    } finally {
+      try { db?.close(); } catch { /* ignore */ }
+    }
+  },
+
+  /**
+   * 切 Provider dry-run 预告：只读校验挂载行、是否已导入、与 config.toml 是否配置该 provider。
+   */
+  switchProviderPreview(ctx, opts = {}) {
+    const pv = inspectProviderTarget(ctx, opts);
+    return {
+      ok: pv.ok,
+      action: pv.action,
+      error: pv.error,
+      sourceProvider: pv.sourceProvider ?? null,
+      targetProvider: pv.targetProvider ?? null,
+      path: pv.dbFile ?? pv.path ?? null,
+      warnings: pv.warnings ?? [],
+    };
+  },
+
+  /**
+   * 切 Provider = 换挂载：只改线程库 `threads.model_provider` 列。
+   * 逐字节不碰 rollout 正文（`.jsonl` / `.jsonl.zst`）。改前写入原值预备份到 backups/codex/switch-provider-*.json。
+   */
+  switchProvider(ctx, opts = {}) {
+    const pv = inspectProviderTarget(ctx, opts);
+    if (!pv.ok || pv.action === 'already') {
+      return {
+        ok: pv.ok,
+        action: pv.action,
+        error: pv.error,
+        sourceProvider: pv.sourceProvider ?? null,
+        targetProvider: pv.targetProvider ?? null,
+        path: pv.dbFile ?? pv.path ?? null,
+        warnings: pv.warnings ?? [],
+      };
+    }
+    const id = String(opts.targetId);
+    const warnings = [...(pv.warnings ?? [])];
+    const backup = writePreImage(ctx, 'codex', {
+      kind: 'switch-provider',
+      targetId: id,
+      threadsDb: pv.dbFile,
+      rollout: pv.file,
+      before: { model_provider: pv.sourceProvider },
+    }, { prefix: 'switch-provider' });
+
+    let db;
+    try {
+      db = new DatabaseSync(pv.dbFile);
+      db.exec('PRAGMA busy_timeout = 15000');
+      const r = updateRowFiltered(db, 'threads', [['model_provider', pv.targetProvider]], { id });
+      if (!r.changes) {
+        return { ok: false, action: 'refused', error: 'retag-verify-failed: UPDATE 没有命中任何行', backup, sourceProvider: pv.sourceProvider, targetProvider: pv.targetProvider, warnings };
+      }
+      const after = db.prepare('SELECT model_provider FROM threads WHERE id = ?').get(id);
+      if (String(after?.model_provider ?? '') !== pv.targetProvider) {
+        return { ok: false, action: 'refused', error: 'retag-verify-failed: 改标后读回的不是目标 model_provider', backup, sourceProvider: pv.sourceProvider, targetProvider: pv.targetProvider, warnings };
+      }
+      warnings.push('rollout-untouched: 会话历史正文（rollout）一个字节都没改，仅变更 threads.model_provider');
+      return {
+        ok: true,
+        action: 'retagged',
+        path: pv.dbFile,
+        backup,
+        threadRows: r.changes,
+        sourceProvider: pv.sourceProvider,
+        targetProvider: pv.targetProvider,
+        warnings,
+      };
+    } catch (err) {
+      return { ok: false, action: 'refused', error: `switch-provider-failed: ${err?.message ?? err}`, backup, warnings };
     } finally {
       try { db?.close(); } catch { /* ignore */ }
     }
@@ -869,7 +1102,7 @@ export const codexWriter = {
     return { ok: true, moved: false, path: file ?? null, warnings };
   },
 
-  write(ctx, { session, targetId, mode, fromTurnIndex = 0, provenance, force = false, account = null, scope = null, title = session.title }) {
+  write(ctx, { session, targetId, mode, fromTurnIndex = 0, provenance, force = false, account = null, scope = null, title = session.title, provider = null }) {
     const warnings = [];
     const root = sessionsRoot(ctx);
     if (!root) return { ok: false, error: 'sessions-dir-unresolved' };
@@ -893,7 +1126,7 @@ export const codexWriter = {
         if (!provenance) return;
         writeSidecarProvenance(file, provenance);
         warnings.push(...registerThread(ctx, reg));
-        warnings.push(...registerThreadRow(ctx, { targetId, session, file, cwd: session.cwd, account, updateCols: APPEND_INDEX_COLS }));
+        warnings.push(...registerThreadRow(ctx, { targetId, session, file, cwd: session.cwd, account, provider, updateCols: APPEND_INDEX_COLS }));
       };
       if (isZstFile(file)) {
         // 目标是宿主压缩过的 `.jsonl.zst`：整帧解压 → 追加 → 重新压成一帧原子替换。
@@ -925,13 +1158,13 @@ export const codexWriter = {
 
     const pre = preflightOverwrite(file, { force, read: readTargetLines });
     if (pre) return { ok: false, ...pre, path: file, targetId, warnings };
-    const lines = buildLines(session, turns, targetId, provenance, { withHeader: true, replay: true, ctx, account });
+    const lines = buildLines(session, turns, targetId, provenance, { withHeader: true, replay: true, ctx, account, provider });
     const backup = backupIfExists(file, ctx, 'codex');
     writeTargetLines(file, lines);
     if (provenance) writeSidecarProvenance(file, provenance);
     warnings.push(...registerThread(ctx, reg));
-    warnings.push(...registerThreadRow(ctx, { targetId, session: { ...session, title }, file, cwd: session.cwd, account,
-      updateCols: [...APPEND_INDEX_COLS, 'title', 'first_user_message', 'preview', 'has_user_event', 'history_mode'],
+    warnings.push(...registerThreadRow(ctx, { targetId, session: { ...session, title }, file, cwd: session.cwd, account, provider,
+      updateCols: [...APPEND_INDEX_COLS, 'title', 'first_user_message', 'preview', 'has_user_event', 'history_mode', ...(provider ? ['model_provider'] : [])],
     }));
     return { ok: true, targetId, path: file, lines: lines.length, mode, backup, warnings };
   },

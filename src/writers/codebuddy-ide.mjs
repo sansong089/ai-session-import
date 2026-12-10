@@ -29,8 +29,10 @@ import {
   resolveCodebuddyWorkspaceKey,
   codebuddyAccountOf,
   codebuddyRootCoords,
+  ideNameOf,
 } from '../readers/codebuddy-ide.mjs';
 import { fitTitleFor, TITLE_MAX } from '../titles.mjs';
+import { targetModeFor } from '../modes.mjs';
 
 const newId = () => newNodeId().replace(/-/g, '');
 
@@ -54,12 +56,17 @@ function invalidateConversations(ctx) {
   conversationCache.delete(ctx);
 }
 
-function findConversation(ctx, targetId) {
-  const best = codebuddyPickBest(conversationMapFor(ctx).get(String(targetId)));
+function findConversation(ctx, targetId, ide = null) {
+  const data = codebuddyIdeDataRoot(ctx);
+  const want = ide ? String(ide).trim().toLowerCase() : null;
+  const matchesIde = (dir) => !want || String(ideNameOf(dir, data) ?? '').toLowerCase() === want;
+  const copies = (conversationMapFor(ctx).get(String(targetId)) ?? []).filter((c) => matchesIde(c.dir));
+  const best = codebuddyPickBest(copies);
   if (best) return { history: best.dir, ws: best.ws, conv: best.convDir };
   // 索引坏了（或工作区 index 读不出）但会话目录还在：仍按 id 找回，
   // 否则 create/append 会在新落点再起一份，旧目录变孤儿
   for (const dir of codebuddyExtensionHistoryDirs(ctx)) {
+    if (!matchesIde(dir)) continue;
     for (const ws of safeReaddir(dir)) {
       const conv = path.join(dir, ws, String(targetId));
       if (fs.existsSync(conv)) return { history: dir, ws, conv };
@@ -90,18 +97,21 @@ function findConversation(ctx, targetId) {
  *   4. 多个账号坐标并存且没有 `--account` → 不猜，报 account-ambiguous 让用户点名；
  *   5. 一个坐标都没有（本机从没开过这个 IDE）→ 按 user/ide 坐标派生（首次启动时就该长这样）。
  */
-function resolveHistoryRoot(ctx, account = null) {
+function resolveHistoryRoot(ctx, account = null, ide = null) {
   const pinned = String(ctx.env.CODEBUDDY_EXTENSION_HISTORY || '').trim();
   if (pinned) return { dir: pinned, why: null };
   const uid = accountIdOf(account);
-  const roots = accountHistoryRoots(ctx).filter((r) => r.canonical);
+  const wantIde = ide ? String(ide).trim() : null;
+  const allRoots = accountHistoryRoots(ctx).filter((r) => r.canonical);
+  const roots = wantIde ? allRoots.filter((r) => String(r.ide ?? '').toLowerCase() === wantIde.toLowerCase()) : allRoots;
   if (uid) {
     const hit = roots.filter((r) => (String(uid).toLowerCase() === 'default' ? r.uid === null : r.uid === uid));
-    if (hit.length) return { dir: hit[0].dir, why: null };
+    if (hit.length === 1) return { dir: hit[0].dir, why: null };
+    if (hit.length > 1) return { dir: null, why: 'account-ambiguous' };
   }
   if (roots.length === 1) return { dir: roots[0].dir, why: null };
   if (roots.length > 1) return { dir: null, why: uid ? 'account-not-found' : 'account-ambiguous' };
-  return { dir: derivedHistoryRoot(ctx), why: null };
+  return { dir: derivedHistoryRoot(ctx, wantIde), why: null };
 }
 
 /**
@@ -117,8 +127,8 @@ function historyDirFor(data, { user = 'default', ide = null, uid = null } = {}) 
 }
 
 /** 本机还没生成过任何账号目录时的派生坐标（首次启动就是这个形状） */
-function derivedHistoryRoot(ctx) {
-  const ide = String(ctx.env.CODEBUDDY_EXTENSION_IDE || 'CodeBuddyIDE').trim() || 'CodeBuddyIDE';
+function derivedHistoryRoot(ctx, ideOverride = null) {
+  const ide = String(ideOverride || ctx.env.CODEBUDDY_EXTENSION_IDE || 'CodeBuddyIDE').trim() || 'CodeBuddyIDE';
   const user = String(ctx.env.CODEBUDDY_EXTENSION_USER || 'default').trim() || 'default';
   const data = codebuddyIdeDataRoot(ctx);
   // 非 default 的 user 层被宿主当成 uid 用（两处同名），所以这里把 user 当 uid 传
@@ -251,7 +261,7 @@ function buildConversation(session, turns, { injectCwd = true } = {}) {
       }
     }
     const ids = msgs.map((m) => m.id);
-    requests.push({ id: newId(), type: 'craft', messages: ids, state: 'complete', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, lastTokens: 0 } });
+    requests.push({ id: newId(), type: targetModeFor('codebuddy-ide', session), messages: ids, state: 'complete', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, lastTokens: 0 } });
     for (const m of msgs) {
       indexMessages.push({ id: m.id, type: 'text', role: m.role, isComplete: true });
       files.push(m);
@@ -489,8 +499,8 @@ function resolveSwitch(ctx, { targetId, account, ide = null, onlyImported = fals
   if (!copies.length) return { error: `conversation-not-found: ${targetId} 不在任何账号的 history 里`, action: 'not-found', warnings };
 
   const wantsDefault = String(uid).toLowerCase() === 'default';
-  const accountOfCopy = (c) => codebuddyAccountOf(c.dir) ?? 'default';
-  const inTarget = (c) => (wantsDefault ? codebuddyAccountOf(c.dir) === null : String(accountOfCopy(c)) === String(uid));
+  const accountOfCopy = (c) => codebuddyAccountOf(c.dir, data) ?? 'default';
+  const inTarget = (c) => (wantsDefault ? codebuddyAccountOf(c.dir, data) === null : String(accountOfCopy(c)) === String(uid));
   const ideOf = (c) => codebuddyRootCoords(c.dir, data)?.ide ?? null;
 
   let sources = copies.filter((c) => !inTarget(c));
@@ -668,11 +678,11 @@ export const codebuddyIdeWriter = {
     return { ok: true, action: 'moved', path: mv.conv, backup: mv.backup, ...r.public, warnings };
   },
 
-  write(ctx, { session, targetId, mode, fromTurnIndex = 0, provenance, force = false, account = null }) {
+  write(ctx, { session, targetId, mode, fromTurnIndex = 0, provenance, force = false, account = null, ide = null }) {
     const warnings = [];
     if (!session.cwd) return { ok: false, error: 'cwd-required', targetId, warnings };
     // 按 targetId 全局找回既有会话：create/append 用同一落点，避免换目录后留下两份
-    let found = findConversation(ctx, targetId);
+    let found = findConversation(ctx, targetId, ide);
     // 导入目标 append 的语义是「落点变化时先搬迁再追加」；原生 append 的 cwd 由编排层钉成目标 cwd，
     // workspace key 相等，不会触发搬迁
     if (found && codebuddyWorkspaceKey(session.cwd) !== found.ws) {
@@ -680,22 +690,22 @@ export const codebuddyIdeWriter = {
       if (mv.moved) {
         warnings.push(mv.warning);
         invalidateConversations(ctx);
-        found = findConversation(ctx, targetId);
+        found = findConversation(ctx, targetId, ide);
       }
     }
-    const picked = found ? { dir: found.history, why: null } : resolveHistoryRoot(ctx, account);
+    const picked = found ? { dir: found.history, why: null } : resolveHistoryRoot(ctx, account, ide);
     if (!picked.dir) {
       return {
         ok: false,
         error: picked.why === 'account-ambiguous' ? 'account-ambiguous' : `account-not-found: ${accountIdOf(account)}`,
         targetId,
-        warnings: [...warnings, 'target-root-unresolved: 本机有多个账号目录，写侧不替你选账号；用 --account <uid> 点名，或 switch-account 显式迁移'],
+        warnings: [...warnings, 'target-root-unresolved: 本机有多个账号或 IDE 目录，写侧不替你选；用 --account <uid> / --ide <CodeBuddyIDE|VSCode> 点名，或 switch-account 显式迁移'],
       };
     }
     const history = picked.dir;
     const wantUid = accountIdOf(account);
     if (!found && wantUid) {
-      const landed = codebuddyAccountOf(history);
+      const landed = codebuddyAccountOf(history, codebuddyIdeDataRoot(ctx));
       if (landed && landed !== wantUid) {
         warnings.push(`account-root-unmatched: --account ${wantUid} 在本机没有 history 目录，这条仍写进 ${landed} 账号；要把已有会话换过去用 switch-account --account ${wantUid} --apply`);
       }
@@ -744,7 +754,7 @@ export const codebuddyIdeWriter = {
       ? { ...prevEntry, lastMessageAt: nowIso }
       : {
           id: String(targetId),
-          type: 'craft',
+          type: targetModeFor('codebuddy-ide', session),
           // 与 syncTitle 的 maxLen 同一个数：写侧不截、同步侧截 200 会让首次导入就漂移
           name: fitTitleFor('codebuddy-ide', session.title).value || 'imported session',
           createdAt: new Date(session.createdAt || Date.now()).toISOString(),

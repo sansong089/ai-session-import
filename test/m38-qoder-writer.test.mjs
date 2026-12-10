@@ -445,3 +445,43 @@ test('read 与 list 同口径：标题取宿主注册表（jsonl 没有标题字
   const s = readSession('qoder-cn', ctx, id).session;
   assert.equal(s.title, '电话机器人', `read 的标题也必须是宿主侧栏那个，实际 ${s.title}`);
 });
+
+test('仅支持本地会话：保留 local/worktree/null execution_kind，排除 remote 与 cloud（registry 与 CLI 两路同口径）', () => {
+  const { ctx, regFile } = setup();
+  const cliDir = path.join(ctx.home, '.qoder-cn', 'projects', 'p');
+  fs.mkdirSync(cliDir, { recursive: true });
+  const writeCli = (id, text) => {
+    const rows = [
+      { type: 'workspace-directories', directories: ['D:/work/demo'] },
+      { type: 'user', uuid: `${id}-u`, timestamp: '2026-10-29T02:00:00.000Z', message: { role: 'user', content: [{ type: 'text', text }] } },
+    ];
+    fs.writeFileSync(path.join(cliDir, `${id}.jsonl`), `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`, 'utf8');
+  };
+
+  const db = new DatabaseSync(regFile);
+  const insSess = db.prepare('INSERT INTO chat_sessions (session_id, title, cwd, execution_kind, created_at, updated_at) VALUES (?,?,?,?,?,?)');
+  const insMsg = db.prepare('INSERT INTO chat_session_messages (session_id, message_id, turn_id, sequence, payload_json, source, created_at, updated_at, role) VALUES (?,?,?,?,?,?,?,?,?)');
+  for (const [id, title, ek] of [
+    ['loc-1', '本地标准', 'local'],
+    ['wt-1', '本地 worktree', 'worktree'],
+    ['rem-1', '远端执行', 'remote'],
+    ['cld-1', '云端会话', 'cloud'],
+  ]) {
+    insSess.run(id, title, 'D:/work/demo', ek, T0, T0);
+    insMsg.run(id, `${id}-m`, `${id}-t`, 1, JSON.stringify({ role: 'user', parts: [{ id: `${id}:t:0`, type: 'text', text: title }] }), 'sdk-projection', T0, T0, 'user');
+  }
+  db.close();
+  // 即使 rem-1 也存在 CLI jsonl，只要注册表标记为非本地，list 与 read 仍须一起排除
+  writeCli('rem-1', '远端 CLI 残档');
+  writeCli('wt-1', 'worktree CLI 正文');
+
+  const ids = listSessions('qoder-cn', ctx, {}).sessions.map((s) => s.id);
+  assert.ok(ids.includes('loc-1'), JSON.stringify(ids));
+  assert.ok(ids.includes('wt-1'), 'worktree 属本地执行形态，必须保留');
+  assert.equal(ids.includes('rem-1'), false, 'execution_kind=remote 不得进入 list');
+  assert.equal(ids.includes('cld-1'), false, 'execution_kind=cloud 不得进入 list');
+  assert.ok(readSession('qoder-cn', ctx, 'loc-1').session);
+  assert.ok(readSession('qoder-cn', ctx, 'wt-1').session);
+  assert.equal(readSession('qoder-cn', ctx, 'rem-1').session, null, 'read 也必须排除远端会话');
+  assert.equal(readSession('qoder-cn', ctx, 'cld-1').session, null, 'read 也必须排除云端会话');
+});

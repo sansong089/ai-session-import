@@ -20,6 +20,7 @@ import {
 } from '../src/ir.mjs';
 import { targetSessionId, forkSessionId, forkBranchKey } from '../src/identity.mjs';
 import { planImport, executePlan } from '../src/import.mjs';
+import { readSession } from '../src/readers/index.mjs';
 import {
   validateExportDir,
   listFolderSessions,
@@ -137,6 +138,7 @@ test('export dry-run 零写盘；--apply 无损保存 7 类 IR Item 并剥离账
       createdAt: 1700000000000,
       updatedAt: 1700000010000,
       model: 'gpt-5-codex',
+      mode: 'plan',
       scope: 'project',
       account: { variant: 'codex', id: 'user-secret-123', name: 'Alice' },
       placed: { directory: 'D:/work/my-repo', scope: 'project', from: 'D:/old-repo' },
@@ -220,6 +222,7 @@ test('export dry-run 零写盘；--apply 无损保存 7 类 IR Item 并剥离账
     assert.equal(raw.session.meta.messagesPath, undefined);
     assert.equal(raw.session.meta.historyRoot, undefined);
     assert.equal(raw.session.projectName, 'my-repo-display');
+    assert.equal(raw.session.mode, 'plan', 'bundle.session.mode 必须原样保留');
     assert.equal(raw.session.meta.hasGit, true);
     assert.equal(raw.session.meta.agent, 'build');
     assert.equal(raw.session.turns[0].items[0].compact, true, 'compact 语义位必须保真');
@@ -232,6 +235,8 @@ test('export dry-run 零写盘；--apply 无损保存 7 类 IR Item 并剥离账
     const readBack = readFolderSession(outDir, ctx, raw.bundleId);
     assert.equal(readBack.ok, true);
     assert.equal(readBack.session.variant, 'folder');
+    assert.equal(readBack.session.mode, 'plan');
+    assert.equal(listFolderSessions(outDir, ctx).sessions[0].mode, 'plan');
     assert.deepEqual(readBack.session.origin, { variant: 'codex', sessionId: 'S1' });
     assert.deepEqual(sessionFingerprints(readBack.session), sessionFingerprints(srcIr), '全量指纹必须无损一致');
     assert.deepEqual(sessionCoreFingerprints(readBack.session), sessionCoreFingerprints(srcIr));
@@ -400,6 +405,75 @@ test('归档会话：默认跳过，includeArchived:true 时导出', () => {
     assert.equal(p2.pairs.length, 1);
     const r2 = executePlan(ctx, p2, { apply: true });
     assert.equal(r2[0].ok, true);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('导出隐私裁剪：剥离 meta 中的 device_id / deviceId / initiator_peer_device_id（含嵌套字段）', () => {
+  const home = tmpHome('device-strip');
+  try {
+    const ctx = ctxFor(home);
+    const outDir = path.join(home, 'exports', 'dev');
+    const sid = '33333333-3333-4333-8333-333333333333';
+    const wbDir = path.join(home, '.workbuddy', 'projects', 'D--work-demo');
+    writeJsonl(path.join(wbDir, `${sid}.jsonl`), [
+      {
+        id: 'ev-0',
+        type: 'session-meta',
+        timestamp: '2026-10-08T00:00:00.000Z',
+        cwd: 'D:/work/demo',
+        meta: {
+          device_id: 'dev-secret-1',
+          deviceId: 'dev-secret-2',
+          initiator_peer_device_id: 'dev-secret-3',
+          nested: { device_id: 'dev-secret-4', keep: 'ok' },
+          agent: 'build',
+        },
+      },
+      { id: 'ev-1', type: 'message', role: 'user', timestamp: '2026-10-08T00:00:01.000Z', content: [{ type: 'input_text', text: '带设备字段的提问' }] },
+      { id: 'ev-2', type: 'message', role: 'assistant', timestamp: '2026-10-08T00:00:02.000Z', content: [{ type: 'output_text', text: '回答' }] },
+    ]);
+
+    // 1. WorkBuddy reader 读侧即剥离设备标识
+    const wbSession = readSession('workbuddy-cn', ctx, sid).session;
+    assert.equal('device_id' in wbSession.meta, false);
+    assert.equal('deviceId' in wbSession.meta, false);
+    assert.equal('initiator_peer_device_id' in wbSession.meta, false);
+    assert.equal(wbSession.meta.nested?.device_id, undefined);
+    assert.equal(wbSession.meta.nested?.keep, 'ok');
+    assert.equal(wbSession.meta.agent, 'build');
+
+    // 2. Folder export 再经 sanitizePortableMeta 兜底也不含任何 device_id（含手工注入 IR meta）
+    const p = planImport(ctx, { from: ['workbuddy-cn'], targetAdapter: createFolderTarget(outDir) });
+    const res = executePlan(ctx, p, { apply: true });
+    assert.equal(res[0].ok, true, JSON.stringify(res[0]));
+    const raw = fs.readFileSync(res[0].path, 'utf8');
+    assert.doesNotMatch(raw, /dev-secret-|initiator_peer_device_id/);
+
+    // 直接通过 folderWriter 验证便携写入层自身也会剥离传入 meta 里的设备字段
+    const direct = createFolderTarget(outDir).writer.write(ctx, {
+      session: {
+        id: 'raw-1',
+        variant: 'codex',
+        title: 'direct',
+        cwd: 'D:/work/demo',
+        createdAt: 1000,
+        updatedAt: 2000,
+        turns: [makeTurn('user', [messageItem('user', 'hi', 1000)], 1000)],
+        meta: { device_id: 'leak-1', deviceId: 'leak-2', initiator_peer_device_id: 'leak-3', extra: { deviceId: 'leak-4', ok: 1 } },
+      },
+      targetId: 'codex--raw-1--12345678',
+      mode: 'create',
+      provenance: { origin: { variant: 'codex', sessionId: 'raw-1' }, chain: [{ variant: 'codex', sessionId: 'raw-1', at: 1000 }], tool: 'session-sync', v: 1 },
+    });
+    assert.equal(direct.ok, true);
+    const parsed = JSON.parse(fs.readFileSync(direct.path, 'utf8'));
+    assert.equal('device_id' in parsed.session.meta, false);
+    assert.equal('deviceId' in parsed.session.meta, false);
+    assert.equal('initiator_peer_device_id' in parsed.session.meta, false);
+    assert.equal(parsed.session.meta.extra?.deviceId, undefined);
+    assert.equal(parsed.session.meta.extra?.ok, 1);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

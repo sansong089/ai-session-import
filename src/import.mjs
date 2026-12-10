@@ -111,9 +111,9 @@ function recoverSourceCompaction(ctx, source, donors, readSourceFn = (v, id) => 
   return changed ? { ...source, turns } : source;
 }
 
-// 落点选项：CLI 的 --cwd / --account / --placement 原样透传给唯一策略出口
+// 落点选项：CLI 的 --cwd / --account / --placement / --ide 原样透传给唯一策略出口
 function placementOpts(opts = {}) {
-  return { cwd: opts.cwd, account: opts.account, placement: opts.placement };
+  return { cwd: opts.cwd, account: opts.account, placement: opts.placement, ide: opts.ide };
 }
 
 // append 的落点：默认仍跟随 placement（m19：改了落点要搬，正文只能有一份）；
@@ -706,6 +706,7 @@ export function planImport(ctx, opts = {}) {
     conflicts,
     // 落点选项随计划一起走：executePlan 缺省时延用它，避免 dry-run 说的落点和 --apply 真写的落点两套口径
     placementOpts: placementOpts(opts),
+    provider: opts.provider ?? null,
     targets: into.map((v) => ({ variant: v, existing: targetIndex.get(v)?.count ?? 0, available: targetIndex.get(v)?.available ?? false })),
     pairs,
     summary,
@@ -832,13 +833,15 @@ function applySkipSelfHeal({ p, writer, ctx, summary, reason, freshIdx }) {
  * @param lockTimeoutMs 抢锁超时
  * @param cwd/account/placement CLI 的 --cwd / --account / --placement，交 placement.mjs 解释
  */
-export function executePlan(ctx, plan, { apply = false, force = false, lock = true, lockTimeoutMs = 30000, cwd = null, account = null, placement = null } = {}) {
+export function executePlan(ctx, plan, { apply = false, force = false, lock = true, lockTimeoutMs = 30000, cwd = null, account = null, placement = null, ide = null, provider = null } = {}) {
   const fromPlan = plan?.placementOpts ?? {};
   const opts = {
     cwd: cwd ?? fromPlan.cwd ?? null,
     account: account ?? fromPlan.account ?? null,
     placement: placement ?? fromPlan.placement ?? null,
+    ide: ide ?? fromPlan.ide ?? null,
   };
+  const chosenProvider = provider ?? plan?.provider ?? null;
   const planAdapters = PLAN_ADAPTERS.get(plan) ?? {};
   const sourceAdapter = planAdapters.sourceAdapter ?? null;
   const targetAdapter = planAdapters.targetAdapter ?? null;
@@ -1112,6 +1115,8 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
           force,
           forkMeta,
           account: place.account ?? null,
+          ide: opts.ide ?? null,
+          provider: chosenProvider,
           scope: place.scope,
           title: action === 'fork' && !tAd?.isBundle ? tagTitle(sourceSession.title, provenance) : sourceSession.title,
         });

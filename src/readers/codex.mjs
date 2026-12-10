@@ -30,6 +30,7 @@ import { assembleTurns, deriveTitle, stripSystemInjections, walkFiles, parseJson
   parseArgs, pushAssistantItem, tableColumns, outputText } from './base.mjs';
 import { previewTitle } from '../titles.mjs';
 import { compactionInjectionKind, compactionSummaryText } from '../text.mjs';
+import { normalizeMode } from '../modes.mjs';
 
 // session_meta 首行含 base_instructions 全文，可达数百 KB，取身份时要读够窗口
 const META_WINDOW = 2 * 1024 * 1024;
@@ -61,51 +62,45 @@ export function threadsDbFile(ctx) {
   }
 }
 
-function threadTitles(ctx) {
-  const file = threadsDbFile(ctx);
-  const map = new Map();
-  if (!file) return map;
-  try {
-    const db = new DatabaseSync(file);
-    try {
-      const cols = tableColumns(db, 'threads');
-      if (!cols.includes('id')) return map;
-      const sel = ['id', cols.includes('name') ? 'name' : null, cols.includes('title') ? 'title' : null].filter(Boolean).join(',');
-      for (const r of db.prepare(`SELECT ${sel} FROM threads`).all()) {
-        const t = String(r.name ?? '').trim() || String(r.title ?? '').trim();
-        if (t) map.set(String(r.id), t);
-      }
-    } finally { db.close(); }
-  } catch { /* 表不存在/被占用 → 退回推导标题 */ }
-  return map;
-}
-
 /**
- * 归属（挂在哪个账号下）以**线程库 threads 行**为准。
+ * 一次打开 state_<N>.sqlite，合并读取 threads 的标题、账号归属与 model_provider。
  *
- * 为什么不是 rollout 头行：切账号只改挂载登记（threads 两列），绝不改会话历史正文；
- * 头行里的 creator_* 是「这条会话当初由谁创建」的历史事实，读侧若仍以它为准，
- * 切完账号读回来还是旧账号 —— 挂载变更就白做了。库里没有这一行时才退回头行（老代际/未登记）。
- * @returns {Map<string, {id:string, accountId:string|null}>}
+ * - 标题优先取 name（用户手动改名），否则取 title（自动摘要）。
+ * - 归属与 model_provider 均以 threads 库表为权威（切账号 / 切 provider 只改挂载行，绝不改 rollout 正文）。
  */
-function threadAccounts(ctx) {
+function threadIndex(ctx) {
   const file = threadsDbFile(ctx);
-  const map = new Map();
-  if (!file) return map;
+  const titles = new Map();
+  const accounts = new Map();
+  const providers = new Map();
+  if (!file) return { titles, accounts, providers };
   try {
     const db = new DatabaseSync(file);
     try {
       const cols = tableColumns(db, 'threads');
-      if (!cols.includes('id') || !cols.includes('creator_user_id')) return map;
-      const sel = ['id', 'creator_user_id', cols.includes('creator_account_id') ? 'creator_account_id' : null].filter(Boolean).join(',');
+      if (!cols.includes('id')) return { titles, accounts, providers };
+      const sel = [
+        'id',
+        cols.includes('name') ? 'name' : null,
+        cols.includes('title') ? 'title' : null,
+        cols.includes('creator_user_id') ? 'creator_user_id' : null,
+        cols.includes('creator_account_id') ? 'creator_account_id' : null,
+        cols.includes('model_provider') ? 'model_provider' : null,
+      ].filter(Boolean).join(',');
       for (const r of db.prepare(`SELECT ${sel} FROM threads`).all()) {
+        const id = String(r.id);
+        const t = String(r.name ?? '').trim() || String(r.title ?? '').trim();
+        if (t) titles.set(id, t);
         const uid = String(r.creator_user_id ?? '').trim();
-        if (!uid) continue;
-        map.set(String(r.id), { id: uid, accountId: r.creator_account_id ? String(r.creator_account_id) : null });
+        if (uid) {
+          accounts.set(id, { id: uid, accountId: r.creator_account_id ? String(r.creator_account_id) : null });
+        }
+        const mp = String(r.model_provider ?? '').trim();
+        if (mp) providers.set(id, mp);
       }
     } finally { db.close(); }
-  } catch { /* 库读不出来 → 退回头行 */ }
-  return map;
+  } catch { /* 表不存在/被占用 → 退回头行与推导标题 */ }
+  return { titles, accounts, providers };
 }
 
 /** 库行优先、头行兜底：两者都没有就是「无归属」，绝不猜 */
@@ -369,6 +364,9 @@ function consumeMeta(ev, acc) {
     if (p.cwd) acc.cwd = p.cwd;
     if (p.timestamp) acc.createdAt = toMs(p.timestamp) || acc.createdAt;
     if (p.model) acc.model = p.model;
+    if (typeof p.model_provider === 'string' && p.model_provider.trim()) acc.modelProvider = p.model_provider.trim();
+    if (typeof p.originator === 'string' && p.originator.trim()) acc.originator = p.originator.trim();
+    if (typeof p.source === 'string' && p.source.trim()) acc.threadSource = p.source.trim();
     // git 有没有 = 宿主自己认不认它是项目会话（实测落 ~/Documents/Codex 桶的 105 条全部无 git）。
     // 写侧要用它决定「不写 git 字段」，所以两个方向都得带出来。
     if (p.git && typeof p.git === 'object') {
@@ -379,7 +377,15 @@ function consumeMeta(ev, acc) {
       acc.account = { variant: 'codex', id: String(p.creator_user_id ?? ''), accountId: p.creator_account_id ? String(p.creator_account_id) : null };
     }
   }
-  if (ev.type === 'turn_context' && ev.payload?.model && !acc.model) acc.model = ev.payload.model;
+  if (ev.type === 'turn_context') {
+    if (ev.payload?.model && !acc.model) acc.model = ev.payload.model;
+    const cm = ev.payload?.collaboration_mode?.mode;
+    if (typeof cm === 'string' && cm.trim()) acc.collaborationMode = cm.trim();
+  }
+  if (ev.type === 'event_msg' && ev.payload?.type === 'task_started') {
+    const cmk = ev.payload?.collaboration_mode_kind;
+    if (!acc.collaborationMode && typeof cmk === 'string' && cmk.trim()) acc.collaborationMode = cmk.trim();
+  }
   if (ev.type === 'event_msg' && ev.payload?.type === 'thread_settings_applied' && ev.payload.thread_settings?.model && !acc.model) {
     acc.model = ev.payload.thread_settings.model;
   }
@@ -459,11 +465,10 @@ export const codexReader = {
 
   list(ctx, opts = {}) {
     const out = [];
-    const hostTitles = threadTitles(ctx);
-    const hostAccounts = threadAccounts(ctx);
+    const { titles: hostTitles, accounts: hostAccounts, providers: hostProviders } = threadIndex(ctx);
     const projectNames = projectRegistry(ctx);
     for (const g of groupThreads(ctx).values()) {
-      const acc = { createdAt: 0, updatedAt: 0, cwd: '', model: null, provenance: null, sessionId: g.id, hasGit: false, git: null, account: null };
+      const acc = { createdAt: 0, updatedAt: 0, cwd: '', model: null, modelProvider: null, originator: null, threadSource: null, collaborationMode: null, provenance: null, sessionId: g.id, hasGit: false, git: null, account: null };
       let userMsgs = 0;
       let preview = '';
       for (const seg of g.segments) {
@@ -493,6 +498,8 @@ export const codexReader = {
         turns: userMsgs,
         turnsApprox: false,
         model: acc.model,
+        mode: normalizeMode(acc.collaborationMode),
+        provider: hostProviders.get(tid) ?? acc.modelProvider ?? null,
         account: accountFor(hostAccounts, tid, acc.account),
         hasGit: !!acc.hasGit,
         provenance: acc.provenance,
@@ -505,12 +512,11 @@ export const codexReader = {
   },
 
   read(ctx, id) {
-    const hostTitles = threadTitles(ctx);
-    const hostAccounts = threadAccounts(ctx);
+    const { titles: hostTitles, accounts: hostAccounts, providers: hostProviders } = threadIndex(ctx);
     const g = groupThreads(ctx).get(String(id));
     if (!g) return null;
     const lines = g.segments.flatMap((seg) => parseJsonl(readText(seg.file)));
-    const acc = { createdAt: 0, updatedAt: 0, cwd: '', model: null, provenance: null, sessionId: String(id), hasGit: false, git: null, account: null };
+    const acc = { createdAt: 0, updatedAt: 0, cwd: '', model: null, modelProvider: null, originator: null, threadSource: null, collaborationMode: null, provenance: null, sessionId: String(id), hasGit: false, git: null, account: null };
     for (const ev of lines) consumeMeta(ev, acc);
 
     const turns = assembleTurns(replayEntries(lines));
@@ -519,6 +525,7 @@ export const codexReader = {
         ev.payload.replacement_history.some((item) => item?.type === 'compaction' && item.encrypted_content);
       return { timestamp: toMs(ev.timestamp), kind: plaintextSummary(ev.payload).trim() ? 'plaintext' : encrypted ? 'encrypted' : 'opaque' };
     });
+    const modelProvider = hostProviders.get(String(id)) ?? acc.modelProvider ?? null;
     const session = makeSession({
       id: String(id),
       variant: 'codex',
@@ -527,6 +534,7 @@ export const codexReader = {
       createdAt: acc.createdAt,
       updatedAt: acc.updatedAt,
       model: acc.model,
+      mode: normalizeMode(acc.collaborationMode),
       account: accountFor(hostAccounts, String(id), acc.account),
       turns,
       meta: {
@@ -534,6 +542,9 @@ export const codexReader = {
         segments: g.segments.map((s) => s.file),
         hasGit: !!acc.hasGit,
         git: acc.git,
+        ...(modelProvider ? { modelProvider } : {}),
+        ...(acc.originator ? { originator: acc.originator } : {}),
+        ...(acc.threadSource ? { threadSource: acc.threadSource } : {}),
         ...(compactions.length ? { compactions } : {}),
         ...(g.archived ? { archived: true } : {}),
       },

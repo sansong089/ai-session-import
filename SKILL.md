@@ -117,6 +117,10 @@ ai-session-import verify --into workbuddy-intl <sessionId>
 # 5) 要把某条会话换到另一个登录账号：先列账号，再按 id 点名（同样是默认 dry-run）
 ai-session-import accounts --into codebuddy-ide,workbuddy-cn,codex
 ai-session-import switch-account --into codebuddy-ide --id <会话id> --account <目标uid> --apply
+
+# 6) Codex 需要按 provider 切换可见分组时：先看配置/线程分布，再按 id 切换（不碰账号与正文）
+ai-session-import providers --into codex
+ai-session-import switch-provider --into codex --id <会话id> --provider custom --apply
 ```
 
 **给用户汇报时**：先说 `actions: create N append N skip N`，再列出实际写入的几条（源 → 目标、行数、校验结果）。不要把 skip 的逐条列出来。
@@ -153,6 +157,8 @@ ai-session-import switch-account --into codebuddy-ide --id <会话id> --account 
 | 「挂到某个账号下」 | `--account <uid>`（省略时取**目标宿主**当前登录账号；源会话自带的账号不会被带过来；只影响**这次写入的新行**） |
 | 「这条会话换到另一个账号」 | `switch-account --into <变体> --id <会话id> --account <目标uid>`（**必须点名 id**，默认 dry-run；可切的 uid 先看 `accounts`） |
 | 「有哪些账号可以切 / 这个宿主按不按账号分区」 | `accounts [--into a,b|auto]`（逐变体报 `partition` / `single-account` / `none` + 取证依据） |
+| 「把 Codex 会话切到另一个 provider（如 custom / openai）」 | `switch-provider --into codex --id <会话id> --provider <id>`（**只改 `threads.model_provider`**，不改账号、不改 rollout 正文；先用 `providers --into codex` 看分布） |
+| 「导入时指定写入哪个 provider」 | `--provider <id>`（目前用于 `codex` 指定 `model_provider`；省略时跟随 `<CODEX_HOME>/config.toml`） |
 | 「宿主装在自定义目录 / 数据被搬走了 / 明明装了却查不到」 | `detect` 看逐家的根定位证据行（哪一档、拒了几条候选）；探测认不出（改过名的目录）就用 `--data-root <变体>=<目录>` 点名 |
 | 「把会话导出到文件夹备份/迁移」 | `export --to <目录> [--from ...] [--since/--project/--id] [--markdown] [--include-archived] [--apply]`（默认 dry-run，剥离源账号信息） |
 | 「查看文件夹里的导出会话 / 从文件夹导进来」 | `list --from-dir <目录>` / `status --from-dir <目录>` / `import --from-dir <目录> [--origin a,b] [--apply]`（`--from-dir` 与 `--from` 互斥） |
@@ -213,6 +219,8 @@ ai-session-import import --from codex --into <目标> --id <id> --apply
   - `workbuddy-cn/intl` 按**列 + 空间表**分区（`sessions.user_id` + 新版 `spaces(user_id, device_id)` / `sessions.space_id`）→ 切换 = 改 `user_id` 并为本地项目会话重绑目标账号的 `space_id`；**目标账号没建过这个项目空间时按宿主 `spaces` + `space_folders` 契约补建**（dry-run 预告 `[会补 project]`），非项目会话与无 `spaces` 表老库只改 `user_id`
   - `codex` 按 `threads.creator_user_id/creator_account_id` 分区 → 切换 = **只改线程库这两列**（挂载登记）；rollout 历史正文一个字节不动（`.jsonl.zst` 也不解压重压），线程库没有该行 → `mount-row-absent` 拒绝（绝不退回改 rollout）；**读侧归属以 `threads` 行为准**；注册表按安装共享
   - 其余有登录态的（`qoder-cn/intl`、`minimax`、`mimo`、`zcode`、`dsh`、`freebuff`、`codebuddy`、`opencode`、`doubao`）是 `single-account`：本地会话行**不带账号归属**，改它不产生宿主可见的变化 → 命令如实报 `switch-unsupported` + 取证依据 + 替代路径，绝不静默；`claude`/`pi`/`cursor`/`cline`/`kilo`/`roo`/`antigravity` 是 `none`
+  - **只处理本地会话，不迁移外围按账号缓存**：WorkBuddy 云端会话（`transport='cloud'`）、Qoder 远端/云端会话与 ZCode 远端宿主任物均不在同步与 `switch-account` 范围内（WorkBuddy 切账号显式报 `cloud-session-unsupported`）；各宿主的个人偏好、侧栏快照、模型与运行时目录等外围按账号缓存（如 `sidebar-list-snapshot.json`、`user-<uid>-personal/`、`electron-owner-atoms:*`、`agent_runtimes`、`.models/`、`inspiration/` 等）**均不支持**同步或迁移
+  - **独立切换 Provider（`providers` / `switch-provider`）与跨宿主模式映射（`mode`）**：只有 `codex` 按 `threads.model_provider` 分区分桶（可用 `switch-provider` 只改库列、不动 rollout 正文），与账号体系互相正交；会话模式（`plan` / `build` / `ask` / `general` / `yolo` 等）通过 `src/modes.mjs` 统一读写与跨宿主映射（不参与内容指纹）
   - 逐家的依据用 `accounts` 命令现查（表在 `src/accounts.mjs`，`test/m52` 断言每个变体都必须有带路径的结论）
 
 - **落点（scope）问题不是失败，是分类**：目标宿主结构上没有「非项目会话」这一层时
@@ -295,7 +303,7 @@ WorkBuddy 的会话列表读的是 `workbuddy.db` 的 `sessions` 索引表，**�
 | `mount-row-absent`（切账号 · codex） | 线程库里没有这一行（rollout 与库本就可能不同步）→ 没有挂载可换。**绝不退回改 rollout 历史正文**；要换归属先让宿主把这条登记进线程库 |
 | `warnings` 里有 `state5-host-predicate-unmeasured` | Codex：`threads.creator_*` 是否真的是宿主列表的过滤谓词**尚未取证**（本机 314/356 行为 NULL 就是反证信号）。归属只登记在 `threads` 行（`rollout-untouched` 说明正文一个字节没改），但别对用户承诺「一定在宿主里可见」 |
 | `warnings` 里有 `account-root-unmatched` | `import --account <uid>` 指定的账号在本机没有 history 目录（codebuddy-ide）。导入不替用户凭空造账号目录；**本机只有一份账号坐标**时仍写进它并告警（不擅自改道），有多份时见下一行。要换账号用 `switch-account` |
-| 报 `account-ambiguous`（codebuddy-ide） | 本机有**多个账号目录**而这次没给 `--account`。写侧不再按「谁最近被改过」挑账号（活动度只解释在用情况，不决定该写哪儿）——冷账号会被 mtime 挤掉，用户以为导进了 B、实际进了 A。先用 `accounts --into codebuddy-ide` 看 uid，再 `--account <uid>` 点名 |
+| 报 `account-ambiguous`（codebuddy-ide） | 本机有**多个账号或 IDE 层目录**而这次没点名。写侧不再按「谁最近被改过」挑账号（活动度只解释在用情况，不决定该写哪儿）——冷账号会被 mtime 挤掉，用户以为导进了 B、实际进了 A。先用 `accounts --into codebuddy-ide` 看 uid 与 IDE 层，再用 `--account <uid>` / `--ide <CodeBuddyIDE\|VSCode>` 点名 |
 | `switch-unsupported` | 该宿主的本地会话行**不带账号归属**（如 qoder 现行 `chat_sessions` 无账号列），改它不产生宿主可见的变化。返回里带取证依据与替代路径（qoder = 跨安装导入），不是 bug，不要去「修」它 |
 | 写了但宿主看不到（ZCode） | ZCode 的侧栏读的是**第二个库** `~/.zcode/v2/tasks-index.sqlite` 的 `tasks` 表，正文写进 `cli/db/db.sqlite` 不足以让它出现。`warnings` 里若有 `tasks-index-absent` / `tasks-table-absent` 就是这个原因；另外落点目录必须真实存在（宿主按目录打开），写侧已 `mkdir -p` |
 | 写了但宿主看不到（MiniMax） | 主列表有 6 个硬门：`columnar_version=3`、`agent_name IN ('mavis','main')`、`archived=0`、`visibility<>'hidden'`、`session_kind NOT IN ('peek','cron')`、`parent_session_id IS NULL`，少一项完全不可见（侧栏分组靠 `project_id` 列，不靠目录） |

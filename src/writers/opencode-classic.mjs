@@ -16,6 +16,7 @@ import { canonicalDirPath, cmpPath, isFile } from '../util.mjs';
 import { candidateRoots } from '../roots.mjs';
 import { makeTitleSyncer } from './title-slots.mjs';
 import { insertProjectRow, ensureGlobalProject, GLOBAL_PROJECT } from './project.mjs';
+import { targetModeFor } from '../modes.mjs';
 
 function dbFile(ctx, variant) {
   const hit = firstExisting(candidateRoots(variant, ctx).filter((x) => x.kind === 'file'));
@@ -284,6 +285,7 @@ export function createOpencodeClassicWriter({ variant }) {
         let lastMsgTs = 0;
         let lastPartTs = 0;
         const nextId = (prefix) => `${prefix}_${String(seq++).padStart(8, '0')}_${newNodeId().replace(/-/g, '').slice(0, 12)}`;
+        const targetAgent = targetModeFor(variant === 'kilo' ? 'opencode' : variant, session);
         for (const turn of turns) {
           for (const msg of turnToMessages(turn, session)) {
             const msgId = nextId('msg');
@@ -298,7 +300,7 @@ export function createOpencodeClassicWriter({ variant }) {
               ['data', JSON.stringify({
                 role: msg.role,
                 time: { created: msgTs },
-                agent: 'build',
+                agent: targetAgent,
                 model: { providerID, modelID },
               })],
             ];

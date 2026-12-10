@@ -999,7 +999,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | `created_at` | `INTEGER` | NOT NULL | — | 创建时间 |
 | `updated_at` | `INTEGER` | NOT NULL | — | 更新时间 |
 | `source` | `TEXT` | NOT NULL | — | — |
-| `model_provider` | `TEXT` | NOT NULL | — | — |
+| `model_provider` | `TEXT` | NOT NULL | — | 模型 provider 标识（列表查询谓词包含 `threads.model_provider IN (...)`，与 `config.toml` 顶层 `model_provider` 对齐；同库可并存 `'custom'` 与 `'openai'`） | 【源码】【真机】 |
 | `cwd` | `TEXT` | NOT NULL | — | 工作目录 |
 | `title` | `TEXT` | NOT NULL | — | 会话标题 |
 | `sandbox_policy` | `TEXT` | NOT NULL | — | — |
@@ -1042,7 +1042,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
 | 存储实体 | 事件类型 `session_meta` / `response_item` / `event_msg` / `turn_context` / `world_state` / `token_usage_record` / `compacted`。普通对话取 `response_item`，避免重复读取 `event_msg` 中的消息投影。 | 【真机】 |
-| 关键列与约束 | `response_item.payload.type`：`message`(role developer\|user\|assistant) / `reasoning` / `custom_tool_call` / `custom_tool_call_output` / `function_call` / `function_call_output`；上下文注入过滤：`# AGENTS.md instructions`、`<turn_aborted>`、`<external_codex_apps_open_page>`、`<environment_context>` 等 role=user 注入块视作非用户输入 | 【真机】 |
+| 关键列与约束 | `response_item.payload.type`：`message`(role developer\|user\|assistant) / `reasoning` / `custom_tool_call` / `custom_tool_call_output` / `function_call` / `function_call_output`；上下文注入过滤：`# AGENTS.md instructions`、`<turn_aborted>`、`<external_codex_apps_open_page>`、`<environment_context>` 等 role=user 注入块视作非用户输入；`turn_context.payload.collaboration_mode.mode` 记录 `'default'` / `'plan'` 等协作模式 | 【真机】 |
 | 标题落点 | 线程库 `threads.title`；`threads.name` 是用户手动改名才有的列 | 【真机】 |
 
 **【真机】原生上下文压缩。** 桌面 0.169.1 的 `compacted` 事件可包含空 `payload.message`，及含 `type='compaction'` / `encrypted_content` 的 `replacement_history`。替代历史同时含保留的用户和开发者上下文。
@@ -1061,7 +1061,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
-| 列表来源 | 侧栏归属由 `state_<N>.sqlite`（`threads`、`projects`、`project_roots`）与 `.codex-global-state.json` 注册表共同索引。宿主迁移器对缺线程行的外部 rollout 报 `missing_sqlite_metadata`。注册表需读-改-写并保留未知键。 | 【真机】 |
+| 列表来源 | 侧栏归属由 `state_<N>.sqlite`（`threads`、`projects`、`project_roots`）与 `.codex-global-state.json` 注册表共同索引，列表按 `threads.model_provider IN (...)` 过滤并与 `config.toml` 的活跃 `model_provider`（未设时默认 `'openai'`）对应。宿主迁移器对缺线程行的外部 rollout 报 `missing_sqlite_metadata`。注册表需读-改-写并保留未知键。 | 【源码】【真机】 |
 | 打开正文依赖 | 非项目：`projectless-thread-ids`（**顶层**）含该 id、`thread-workspace-root-hints[id]` = 桶根字符串、`thread-projectless-output-directories[id]` = `<会话目录>/outputs`（后两者在 **owner 分区键** `electron-owner-value:<key>:<ownerId>` 下，顶层裸键宿主**读不到**），**不**挂 `thread-project-assignments`；项目：新版写入 `state_<N>.sqlite` 的 `projects` + `project_roots`（按安装共享），兼容层写入 `thread-project-assignments[id]` = `{projectKind:"local", projectId}`、`local-projects[projectId]` = `{id, name, rootPaths:[repo根], createdAt, updatedAt}`、projectId 进 `project-order` | 【真机】键结构 ／【源码】宿主 storageKey→a6 只解析 owner 空间键 |
 | 标题裁决 | 线程库优先使用 `threads.name`，其次使用 `threads.title`。`name` 保存宿主手动改名。 | 【真机】 |
 | 缺字段后果 | 宿主列表是否按 `creator_user_id` 过滤（决定切账号后旧会话是否可见） | 【待证 待证-codex-1】 |
@@ -1104,9 +1104,9 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
 | 登录态落点 | `storage/skeleton/account-snapshot.json → primary.uid`（当前登录 uid 的唯一权威来源） | 【真机】 |
-| 账号分区 | 新版 `spaces`（含 `user_id`、`device_id`、`primary_folder_path`）与 `sessions.user_id` 均按账号分区；`spaces` 通过 `sessions.space_id` 决定项目归属，不同账号对同一目录各自维护独立 `spaces` 行；`projects/<slug>` 与 `workspaces` / `workspace_trust_decisions` 按安装共享 | 【真机】【源码】 |
+| 账号分区 | 新版 `spaces`（含 `user_id`、`device_id`、`primary_folder_path`）与 `sessions.user_id` 均按账号分区；`spaces` 通过 `sessions.space_id` 决定项目归属，不同账号对同一目录各自维护独立 `spaces` 行；`projects/<slug>` 与 `workspaces` / `workspace_trust_decisions` 按安装共享。外围状态缓存（`<uid>/sidebar-list-snapshot.json`、`user-<uid>-personal/`）也按账号分目录存放，但不参与主列表或正文存储 | 【真机】【源码】 |
 | 会话账号字段 | `sessions.user_id`（不能凭空造：宿主自己的行来自当前登录）；新版项目会话同时由 `sessions.space_id → spaces.id` 绑定目标账号的本地活动空间 | 【真机】【源码】 |
-| 切换账号影响 | 改 `sessions.user_id`；若库含 `spaces` 表与 `sessions.space_id` 列，本地项目会话须同步把 `sessions.space_id` 重绑到目标账号对应 `cwd` 与 `device-id` 的 active 空间，目标账号无该项目时按宿主契约补建 `spaces` 与 `space_folders` 行（非项目会话与无 `spaces` 表老库不动空间） | 【真机】【源码】 |
+| 切换账号影响 | 改 `sessions.user_id`；仅限本地会话（`transport='local'`），`transport='cloud'` 的云端会话不纳入本地列表与切换范围；若库含 `spaces` 表与 `sessions.space_id` 列，本地项目会话须同步把 `sessions.space_id` 重绑到目标账号对应 `cwd` 与 `device-id` 的 active 空间，目标账号无该项目时按宿主契约补建 `spaces` 与 `space_folders` 行（非项目会话与无 `spaces` 表老库不动空间） | 【真机】【源码】 |
 
 ### V3 目录与库全貌
 
@@ -1182,12 +1182,12 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | `status` | `TEXT` | NOT NULL | `'Pending'` | 状态 |
 | `created_at` | `INTEGER` | NOT NULL | — | 创建时间 |
 | `updated_at` | `INTEGER` | NOT NULL | — | 更新时间 |
-| `deleted_at` | `INTEGER` | — | — | — |
+| `deleted_at` | `INTEGER` | — | — | 软删标记（`NULL` 或 `< 0` 为未删除，非负时间戳为已删除） |
 | `is_playground` | `INTEGER` | NOT NULL | `0` | — |
 | `model` | `TEXT` | — | — | 模型引用 |
-| `mode` | `TEXT` | — | — | — |
+| `mode` | `TEXT` | — | — | 交互模式（宿主 `rowMode` 收敛 `'craft'` / `'ask'` / `'plan'` / `'expert'` / `'quick'`，缺省退回 `'craft'`） |
 | `last_activity_at` | `INTEGER` | — | — | — |
-| `source_mode` | `TEXT` | — | — | — |
+| `source_mode` | `TEXT` | — | — | 来源/场景模式（与正文 `session-meta` 中 `codebuddy.ai.sourceMode` / `welcomeMode` 对应：`'craft'` / `'working'` / `'plan'` / `'coding'` / `'design'`） |
 | `is_background_automation` | `INTEGER` | — | — | — |
 | `expert_id` | `TEXT` | — | — | — |
 | `expert_locale` | `TEXT` | — | — | — |
@@ -1205,7 +1205,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | `thought_level` | `TEXT` | — | — | — |
 | `addon_selection` | `TEXT` | — | — | — |
 | `session_settings` | `TEXT` | — | — | — |
-| `transport` | `TEXT` | NOT NULL | `'local'` | — |
+| `transport` | `TEXT` | NOT NULL | `'local'` | 传输类型（`'local'` 为本地会话；`'cloud'` 为云端会话，不带本地 jsonl） |
 | `conversation_origin` | `TEXT` | — | — | — |
 | `visibility` | `TEXT` | — | — | 可见性 |
 | `group_id` | `TEXT` | — | — | — |
@@ -1263,7 +1263,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
-| 列表来源 | UI 的会话列表读的是 db 索引，不是目录扫描；只写 jsonl 会「写了但看不到」 | 【真机】 |
+| 列表来源 | UI 的会话列表读的是 db 索引，不是目录扫描；只写 jsonl 会「写了但看不到」。宿主本地列表查询以 `transport = 'local' AND (deleted_at IS NULL OR deleted_at < 0)` 为过滤口径（`transport = 'cloud'` 的云端记录常带 `deleted_at = -1` 哨兵值，不属本地会话） | 【源码】【真机】 |
 | 打开正文依赖 | —（正文 jsonl 本身） | 【真机】 |
 | 标题裁决 | `sessions.custom_title` 列（`isUserDefinedTitle = customTitle 非空`，用户在宿主里手动改名的标记）> 正文 `custom-title` 行 > `sessions.title` 列 > 正文 `ai-title` 行 > 首条 user 文本；读侧不按长度截断标题，超长由宿主按 UTF-16 code unit 切 | 【真机】 |
 | 缺字段后果 | 索引行缺失或落后时宿主侧栏不列该会话 | 【真机】 |
@@ -1306,7 +1306,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
 | 登录态落点 | `account_profiles`、`qoder-data.v1.ext.json` 的 `.accounts`、`~/.qoder-cn/.models/<account-uuid>/` | 【真机】 |
-| 账号分区 | 现行注册表不带账号归属：`chat_sessions` 无账号列 → 宿主列表不按账号过滤 | 【真机】 |
+| 账号分区 | 现行注册表不带账号归属：`chat_sessions` 无账号列 → 宿主列表不按账号过滤；`agent_runtimes` / `rc_ingress_environments` 与 `.models/<account-uuid>/` 为外围配置/运行时缓存，不记录会话归属 | 【真机】【源码】 |
 | 会话账号字段 | 列表行上的账户 `account` 只来自桌面库 `chat_session.user_id`；CLI jsonl 里没有用户字段；旧代 `local.db` 的 `user_id` 是历史账号线索，只在它存在时用于补账户元数据 | 【真机】 |
 | 切换账号影响 | —（未见登记） | 【真机】 |
 
@@ -1401,10 +1401,10 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | `side_chat_close_reason` | `TEXT` | — | — | — |
 | `side_chat_cleanup_failure_code` | `TEXT` | — | — | — |
 | `conversation_mode` | `TEXT` | NOT NULL | `'normal'` | — |
-| `product_mode` | `TEXT` | NOT NULL | `'coding'` | — |
+| `product_mode` | `TEXT` | NOT NULL | `'coding'` | 产品场景模式（`CHECK` 约束仅允许 `'coding'` / `'general'`；输入别名 `professional`→`'coding'`、`vibe`→`'general'`） |
 | `title` | `TEXT` | NOT NULL | — | 会话标题 |
 | `cwd` | `TEXT` | NOT NULL | — | 工作目录 |
-| `execution_kind` | `TEXT` | — | — | — |
+| `execution_kind` | `TEXT` | — | — | 执行形态（本地口径归一化为 `'local'` 与 `'worktree'`；云端快照另存于 `cloud_session_cache`） |
 | `workspace_id` | `TEXT` | — | — | 所属工作区 ID |
 | `git_branch` | `TEXT` | — | — | — |
 | `model` | `TEXT` | — | — | 模型引用 |
@@ -1420,7 +1420,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | `archived_at` | `TIMESTAMP` | — | — | — |
 | `deleted_at` | `TIMESTAMP` | — | — | — |
 | `message_envelope_version` | `INTEGER` | — | — | — |
-| `initiator_peer_device_id` | `TEXT` | — | — | — |
+| `initiator_peer_device_id` | `TEXT` | — | — | 跨端发起设备 ID（本地会话默认 `NULL`，宿主创建本地会话时不回填 `local_device_identity`） |
 
 表级约束：
 
@@ -1470,7 +1470,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | `name` | `TEXT` | NOT NULL | — | 显示名 |
 | `workspace_source` | `TEXT` | NOT NULL | — | — |
 | `root_paths_json` | `TEXT` | NOT NULL | — | — |
-| `product_mode` | `TEXT` | NOT NULL | `'coding'` | — |
+| `product_mode` | `TEXT` | NOT NULL | `'coding'` | 产品场景模式（`CHECK` 约束仅允许 `'coding'` / `'general'`；输入别名 `professional`→`'coding'`、`vibe`→`'general'`） |
 | `extra_json` | `TEXT` | NOT NULL | `'{}'` | — |
 | `created_at` | `INTEGER` | NOT NULL | — | 创建时间 |
 | `updated_at` | `INTEGER` | NOT NULL | — | 更新时间 |
@@ -1535,7 +1535,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
-| 列表来源 | CLI 明文 jsonl 与桌面库两路并存：同 id 只出一条，正文取明文；桌面库行只提供元数据 / 账户 | 【真机】 |
+| 列表来源 | CLI 明文 jsonl 与桌面库两路并存：同 id 只出一条，正文取明文；桌面库行只提供元数据 / 账户。`chat_sessions` 中本地会话 `execution_kind` 为 `NULL`/空/`'local'`/`'worktree'`，云端会话快照仅存于独立表 `cloud_session_cache`，不作为本地会话登记或回放 | 【源码】【真机】 |
 | 打开正文依赖 | 项目会话的 `chat_sessions.workspace_id` 必须命中同库 `workspaces` 行（侧栏按它分组）；认领不到时宿主 `save()` 会补登记一行（随机 v4 uuid + `root_paths_json` 用宿主的 realpath 形态） | 【真机】 |
 | 标题裁决 | `chat_sessions.title` | 【真机】 |
 | 缺字段后果 | 旧代密文库正文不可读（降级只读元数据） | 【真机】 |
@@ -1732,8 +1732,8 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | `task_id` | `TEXT` | PK(2), NOT NULL | — | — |
 | `title` | `TEXT` | NOT NULL | `''` | 会话标题 |
 | `task_status` | `TEXT` | — | — | — |
-| `provider` | `TEXT` | — | — | — |
-| `mode` | `TEXT` | NOT NULL | `'build'` | — |
+| `provider` | `TEXT` | — | — | 提供方标识（桌面本地任务列表按 `provider = 'glm'` 查询） |
+| `mode` | `TEXT` | NOT NULL | `'build'` | 任务模式（宿主枚举 `'build'` / `'edit'` / `'plan'` / `'yolo'` / `'guarded'`；CLI 库消息 `message.data.mode` 同步携带） |
 | `model` | `TEXT` | — | — | 模型引用 |
 | `migration_source` | `TEXT` | — | — | — |
 | `forked_from_task_id` | `TEXT` | — | — | — |
@@ -1749,7 +1749,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | `last_unread_at` | `INTEGER` | NOT NULL | `0` | — |
 | `cron_automation_id` | `TEXT` | — | — | — |
 | `off_peak_task_id` | `TEXT` | — | — | — |
-| `host_id` | `TEXT` | — | — | — |
+| `host_id` | `TEXT` | — | — | 所属宿主键（关联 `hosts.host_id`：本地为 `'local'`，`hosts.kind = 'local'`；远端 SSH/服务器为 `'server'`） |
 | `root_path` | `TEXT` | — | — | — |
 | `project_id` | `TEXT` | — | — | 所属项目 ID |
 | `execution_directories` | `TEXT` | — | — | — |
@@ -1757,10 +1757,10 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | `cli_title` | `TEXT` | — | — | — |
 | `handoff_pending` | `INTEGER` | NOT NULL | `0` | — |
 | `cli_title_source` | `TEXT` | — | — | — |
-| `cli_created_at` | `INTEGER` | — | — | — |
-| `cli_updated_at` | `INTEGER` | — | — | — |
+| `cli_created_at` | `INTEGER` | — | — | CLI 创建毫秒时间戳（桌面列表过滤要求 `IS NOT NULL`） |
+| `cli_updated_at` | `INTEGER` | — | — | CLI 更新毫秒时间戳 |
 | `cli_last_outcome` | `TEXT` | — | — | — |
-| `cli_deleted` | `INTEGER` | — | — | — |
+| `cli_deleted` | `INTEGER` | — | — | CLI 软删标记（`0` 或 `NULL` 为未删除） |
 
 表级约束：
 
@@ -1806,7 +1806,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
-| 列表来源 | 桌面侧栏读 `tasks-index.sqlite` 的 `tasks`（本地会话 `workspace_identity` 恒 NULL 且 `workspace_key === workspace_path`）；**只写正文库不会出现在侧栏** | 【真机】 |
+| 列表来源 | 桌面侧栏读 `tasks-index.sqlite` 的 `tasks`（查询条件 `provider = 'glm' AND deleted = 0 AND coalesce(cli_deleted,0) = 0 AND cli_created_at IS NOT NULL`，本地会话 `workspace_identity` 恒 NULL、`host_id = 'local'` 且 `workspace_key === workspace_path`）；**只写正文库不会出现在侧栏** | 【源码】【真机】 |
 | 打开正文依赖 | —（正文库直读） | 【真机】 |
 | 标题裁决 | `tasks.title_overridden = 1` 才算用户已定名 | 【真机】 |
 | 缺字段后果 | 宿主加载外部构造会话的 oracle（CLI / 桌面能列出并打开）未取证；读侧已覆盖 | 【待证 待证-zcode-1】 |
@@ -3061,7 +3061,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
-| 默认根 | `<Data>/<user>/<ideType>/<uid>/history/<md5(workspace)>/`；`<Data>` 按 Electron userDataDir 平台规则：Windows `%LOCALAPPDATA%/CodeBuddyExtension/Data`、macOS `~/Library/Application Support/CodeBuddyExtension/Data`、Linux `~/.config/CodeBuddyExtension/Data`（源码级通用规则；仅 Windows 形做过真机核验）；`<ideType>`：`CodeBuddyIDE` / `VSCode` / `Cursor` 等；`<uid>` 为账号目录 | 【真机】 |
+| 默认根 | `<Data>/<user>/<ideType>/<uid>/history/<md5(workspace)>/`；`<Data>` 按 Electron userDataDir 平台规则：Windows `%LOCALAPPDATA%/CodeBuddyExtension/Data`、macOS `~/Library/Application Support/CodeBuddyExtension/Data`、Linux `~/.config/CodeBuddyExtension/Data`（源码级通用规则；仅 Windows 形做过真机核验）；`<ideType>`：`CodeBuddyIDE` / `VSCode` / `Cursor` 等；`<uid>` 为账号目录（亦可能存在四段工作区别名目录 `<Data>/<user>/<ideType>/<base64-alias>/history/`，此时 `<user>` 本身是账号 uid 或 `default`，`<base64-alias>` 为工作区编码而非账号或 IDE 名） | 【真机】 |
 | 官方覆盖变量 | —（未见官方环境变量） | 【真机】 |
 | 目录归属判据 | `history/` 下含工作区 `index.json` 与 `<conversationId>/` 子目录 | 【真机】 |
 

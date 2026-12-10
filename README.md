@@ -123,11 +123,13 @@ node bin/ai-session-import.mjs import --from codex --since 7d --apply
 1. **一定是同一个 app 内部的事。** `--into` 只接受一个变体；CodeBuddy IDE 的 `--ide` 也不允许把会话挂到另一个 IDE 层（CodeBuddyIDE ↔ VSCode 是两个 app）。a app → b app 属于 `import` 的职责。
 2. **只 move 不 copy，不改会话历史正文。** 账号是目录层的那家（CodeBuddy IDE）会**搬**会话目录，源侧必须清空，绝不留下第二份；目标账号已有同 id 时直接拒绝（`target-occupied`），不复制、不覆盖、不删任何一方。会话历史正文（CodeBuddy IDE 的 `index.json` + `messages/*`、Codex 的 rollout / `.jsonl.zst`）一个字节都不动，改的只是「这条挂在谁名下」的登记。
 
-可切的四家：CodeBuddy IDE、WorkBuddy（cn / intl）、Codex。
+可切的四家：CodeBuddy IDE、WorkBuddy（cn / intl）、Codex（仅处理本地会话；不支持云端会话，也不迁移侧栏快照、个人记忆或模型缓存等外围按账号状态）。
 
 ```bash
 ai-session-import accounts --into auto                 # 逐家看：按不按账号分区、本机有哪些账号、登录态在哪
 ai-session-import switch-account --into codebuddy-ide --id <会话id> --account <目标uid> --apply
+ai-session-import providers --into codex               # 查 provider 分桶（与账号切换正交）
+ai-session-import switch-provider --into codex --id <会话id> --provider custom --apply
 ```
 
 ## 设计原则

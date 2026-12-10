@@ -473,18 +473,19 @@ export function mergeSessions(list) {
       });
     }
 
-    // account 同理：qoder CLI 明文副本没有 user_id，同 id 的桌面库行有
+    // account / mode 同理：qoder CLI 明文副本或其它 sibling 缺失时，从同 id 注册表/桌面库补齐
     const account = kept.s.account ?? scored.map((x) => x.s.account).find((a) => a && a.id) ?? null;
+    const mode = kept.s.mode ?? scored.map((x) => x.s.mode).find((m) => typeof m === 'string' && m) ?? null;
 
-    out.push({ s: { ...kept.s, provenance: provenance ?? null, account, placed: provenance?.placed ?? null }, first: kept.idx });
+    out.push({ s: { ...kept.s, provenance: provenance ?? null, account, placed: provenance?.placed ?? null, ...(mode ? { mode } : {}) }, first: kept.idx });
   }
   out.sort((a, b) => a.first - b.first);
   return { sessions: out.map((x) => x.s), conflicts };
 }
 
 // 单个副本读取时补齐身份：首选副本没有 origin 时，用同 id 其它副本的 provenance（或已读出的 IR）覆盖；
-// account 同理（qoder CLI 副本没有 user_id，桌面库行有）。
-// 与 mergeSessions 的补齐规则一致，保证 list 摘要与 read 正文在身份/账户上永远说同一件事。
+// account / mode 同理（qoder CLI 副本没有 user_id / mode 时从桌面库补）。
+// 与 mergeSessions 的补齐规则一致，保证 list 摘要与 read 正文在身份/账户/模式上永远说同一件事。
 export function adoptSiblingIdentity(session, donors) {
   if (!session) return session;
   if (!session.origin) {
@@ -500,6 +501,10 @@ export function adoptSiblingIdentity(session, donors) {
   if (!session.account) {
     const a = (donors ?? []).map((d) => d?.account).find((x) => x && x.id);
     if (a) session.account = a;
+  }
+  if (!session.mode) {
+    const m = (donors ?? []).map((d) => d?.mode).find((x) => typeof x === 'string' && x);
+    if (m) session.mode = m;
   }
   return session;
 }

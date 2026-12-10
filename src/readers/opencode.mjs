@@ -11,6 +11,7 @@ import { openDb, safeJson, tableExists, tableHasColumn, existingFiles, assembleT
 import { classicListFromDb, classicReadFromDb } from './opencode-classic.mjs';
 import { legacyOpencodeId, isNativeOpencodeId, importedNativeId } from '../opencode-id.mjs';
 import { splitCompactionSegments } from '../text.mjs';
+import { normalizeMode } from '../modes.mjs';
 
 // 候选库可能不止一个（env 指定的库 + XDG/ Roaming 默认库并存）：全部读，再由 listSessions 按 id 合并
 function dbFiles(ctx) {
@@ -118,6 +119,7 @@ function listOne(file, opts = {}) {
         createdAt: Number(row.time_created) || 0,
         updatedAt: Number(row.time_updated) || 0,
         turns: counts.get(row.id) ?? 0,
+        mode: normalizeMode(row.agent),
         provenance: prov,
         source: 'db',
         sourcePath: file,
@@ -154,8 +156,10 @@ function readOne(file, id) {
     const msgs = db.prepare('SELECT * FROM session_message WHERE session_id = ? ORDER BY seq').all(row.id);
 
     const entries = [];
+    let msgAgent = null;
     for (const m of msgs) {
       const data = safeJson(m.data, {});
+      if (!msgAgent && typeof data?.agent === 'string' && data.agent.trim()) msgAgent = data.agent.trim();
       const ts = Number(data?.time?.created) || Number(m.time_created) || 0;
       if (m.type === 'user') {
         const items = userTextItems(data.text, ts);
@@ -191,8 +195,9 @@ function readOne(file, id) {
       createdAt: Number(row.time_created) || 0,
       updatedAt: Number(row.time_updated) || 0,
       model: safeJson(row.model, null)?.id ?? null,
+      mode: normalizeMode(row.agent || msgAgent),
       turns,
-      meta: { sourcePath: file, agent: row.agent ?? null, version: row.version ?? null },
+      meta: { sourcePath: file, agent: row.agent ?? msgAgent ?? null, version: row.version ?? null },
     });
     applyProvenanceToIR(session, prov);
     return finalizeSession(session);
