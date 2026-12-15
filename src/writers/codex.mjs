@@ -511,13 +511,14 @@ function turnToItems(turn, session) {
   let userTs = 0;
   function flushUser() {
     if (userBlocks && userBlocks.length) {
-      out.push({ ts: userTs, payload: { type: 'message', id: newNodeId(), role: 'user', content: userBlocks } });
       if (pureCompaction && compactBlocks.length === userItems.length) {
         const message = compactBlocks.join('\n\n');
         out.push({ ts: userTs, type: 'compacted', payload: {
           message,
           replacement_history: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: message }] }],
         } });
+      } else {
+        out.push({ ts: userTs, payload: { type: 'message', id: newNodeId(), role: 'user', content: userBlocks } });
       }
     }
     userBlocks = null;
@@ -605,12 +606,13 @@ function withLegacyReplay(lines, opts = {}) {
   for (const line of lines) {
     const { type, payload, timestamp } = line;
     if (type === PROVENANCE_LINE_TYPE) closeTurn();
-    if (type !== 'response_item') {
+    const boundary = type === 'compacted';
+    if (!boundary && type !== 'response_item') {
       out.push(line);
       continue;
     }
     const isUser = payload?.type === 'message' && payload.role === 'user';
-    if (isUser) {
+    if (isUser || boundary) {
       closeTurn();
       const ms = Date.parse(timestamp);
       const id = uuidv7(ms);
@@ -623,6 +625,7 @@ function withLegacyReplay(lines, opts = {}) {
     out.push(line);
     if (!turn) continue;
     turn.last = timestamp;
+    if (boundary) event(timestamp, { type: 'context_compacted' });
     if (payload?.type !== 'message' || (!isUser && payload.role !== 'assistant')) continue;
     const message = messageText(payload);
     if (!message) continue;

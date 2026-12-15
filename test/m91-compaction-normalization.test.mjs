@@ -200,6 +200,47 @@ test('OpenCode v2 carries marked summary fragments in one user row with ordinary
   assert.equal(back.turns[1].items.some((item) => item.kind === 'attachment'), true);
 });
 
+test('Codex paginated history preserves origin, compaction and bidirectional skip after losing inline provenance', (t) => {
+  const { home, ctx } = setupHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const id = mintTargetId('workbuddy-cn', 'paginated-summary', TS);
+  const seed = { ...sourceWithCompact(), id, variant: 'workbuddy-cn' };
+  assert.ok(getWriter('workbuddy-cn').write(ctx, { session: seed, targetId: id, mode: 'create' }).ok);
+  const plan = (from, into, key) => planImport(ctx, { from: [from], into: [into], ids: [key] });
+  const [copy] = executePlan(ctx, plan('workbuddy-cn', 'codex', id), { apply: true });
+  assert.ok(copy.verify?.ok);
+  const rows = fs.readFileSync(copy.path, 'utf8').trim().split('\n').map(JSON.parse)
+    .filter(row => row.type !== 'session-sync-provenance');
+  rows[0].payload.history_mode = 'paginated';
+  const i = rows.findIndex(row => row.type === 'compacted');
+  assert.equal(rows[i].payload.message, BARE);
+  assert.equal(rows[i + 1].payload.type, 'context_compacted');
+  assert.ok(!rows.some(row => row.payload?.type === 'user_message' && row.payload.message.includes(BARE)));
+  // 旧版分页后，UserMessage 投影夹在摘要消息与 compacted 之间。
+  const timestamp = rows[i].timestamp;
+  const text = '<cb_summary>' + BARE + '</cb_summary>';
+  const old = [
+    { timestamp, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } },
+    { timestamp, type: 'event_msg', payload: { type: 'item_completed', item: { type: 'UserMessage', content: [{ type: 'text', text }] } } },
+  ];
+  for (const mirrors of [old, []]) {
+    const history = [...rows.slice(0, i), ...mirrors, ...rows.slice(i)];
+    fs.writeFileSync(copy.path, history.map(JSON.stringify).join('\n') + '\n');
+    const listed = listSessions('codex', ctx).sessions.find(s => s.id === copy.targetId);
+    const read = readSession('codex', ctx, copy.targetId).session;
+    assert.equal(listed.turns, seed.turns.length);
+    assert.deepEqual(listed.provenance.origin, read.origin);
+    assert.deepEqual(sessionCoreFingerprints(read), sessionCoreFingerprints(seed));
+    assert.deepEqual(read.turns.flatMap(turn => turn.items.filter(it => it.compact).map(it => it.text)), [BARE]);
+    for (const [from, into, source, target] of [
+      ['codex', 'workbuddy-cn', copy.targetId, id], ['workbuddy-cn', 'codex', id, copy.targetId],
+    ]) {
+      const [pair] = plan(from, into, source).pairs;
+      assert.deepEqual([pair.action, pair.targetId], ['skip', target]);
+    }
+  }
+});
+
 test('multi-source import inherits compact marks from a covered same-origin prefix', (t) => {
   const { home, ctx } = setupHome();
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -211,11 +252,10 @@ test('multi-source import inherits compact marks from a covered same-origin pref
   const codex = executePlan(ctx, first, { apply: true })[0];
   assert.equal(codex.verify?.ok, true);
   const persisted = fs.readFileSync(codex.path, 'utf8').trim().split('\n').map(JSON.parse);
-  const oldRows = persisted.filter((row) => row.type !== 'compacted');
-  for (const row of oldRows) {
-    if (row.type !== 'response_item' || row.payload.role !== 'user') continue;
-    for (const block of row.payload.content) block.text = block.text.replace('<cb_summary>', '').replace('</cb_summary>', '');
-  }
+  assert.equal(persisted.some(row => row.payload?.role === 'user' && row.payload.content.some(c => c.text?.includes(BARE))), false);
+  const oldRows = persisted.map(row => row.type === 'compacted' ? {
+    ...row, type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: row.payload.message }] },
+  } : row);
   fs.writeFileSync(codex.path, oldRows.map(JSON.stringify).join('\n') + '\n');
   const longer = { ...seed, id: codex.targetId, variant: 'codex' };
   assert.equal(getWriter('codex').write(ctx, { session: longer, targetId: codex.targetId, mode: 'append', fromTurnIndex: 2 }).ok, true);

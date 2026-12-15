@@ -345,7 +345,9 @@ function compactText(items) {
 }
 
 function previousBodyEvent(previous, event) {
-  if (event.type === 'event_msg' && event.payload?.type === 'user_message' &&
+  const projection = event.payload?.type === 'user_message' ||
+    (event.payload?.type === 'item_completed' && event.payload.item?.type === 'UserMessage');
+  if (event.type === 'event_msg' && projection &&
       previous?.timestamp === event.timestamp && previous.payload?.role === 'user') return previous;
   return event;
 }
@@ -502,7 +504,8 @@ export const codexReader = {
         provider: hostProviders.get(tid) ?? acc.modelProvider ?? null,
         account: accountFor(hostAccounts, tid, acc.account),
         hasGit: !!acc.hasGit,
-        provenance: acc.provenance,
+        // 分页迁移可能移除内嵌来源行，计划阶段也必须与 read() 使用同一身份。
+        provenance: acc.provenance || readSidecarProvenance(first.file),
         sourcePath: first.file,
         segments: g.segments.map((s) => s.file),
         ...(g.archived ? { archived: true } : {}),
