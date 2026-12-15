@@ -309,6 +309,7 @@ WorkBuddy 的会话列表读的是 `workbuddy.db` 的 `sessions` 索引表，**�
 | 写了但宿主看不到（MiniMax） | 主列表有 6 个硬门：`columnar_version=3`、`agent_name IN ('mavis','main')`、`archived=0`、`visibility<>'hidden'`、`session_kind NOT IN ('peek','cron')`、`parent_session_id IS NULL`，少一项完全不可见（侧栏分组靠 `project_id` 列，不靠目录） |
 | MiniMax 压缩历史 | reader 回读可达快照链。普通导入保留标签摘要。原生写入可在隔离根验证，当前登录实例的真机探针仅创建单条合成会话。`repair --into minimax --id <id>` 预览已有标签能否原地升级。隔离写入中断时用同一隔离根重跑；若报告活动 revision 冲突，保留现场并查看 `references/program-spec.md`。 |
 | 写了但 Codex 侧栏看不到，或打开后没有正文 | 查 `state_<N>.sqlite` 的 `threads` 索引、全局注册表及 rollout 的 `session_meta` 和 legacy 回放事件。对带 session-sync 来源标记的旧导入复跑同一条 `import --apply` 可自愈。`verify` 校验的是 session-sync 读回，桌面可读性用宿主 `thread/read` 复核。 |
+| Codex 摘要显示成用户气泡，或分页后往返被判为新会话/身份冲突 | 纯摘要应写为 `compacted` 并在 legacy 回放中生成 `context_compacted`。列表与正文读取均须在内嵌来源缺失时回退同名 `.session-sync.json`。旧标签消息与边界的重复记录可由 reader 去重，但普通 `skip` 不会原地升级分页展示。保留备份并区分同步校验、宿主显示和实际续写验收，详见 `references/agent-storage.md` 的 Codex 压缩与分页说明。 |
 | 写了但 CodeBuddy 看不到 | 会话必须在 `<root>/projects/<compressPath(真实 cwd)>/<会话ID>.jsonl`，行内 `sessionId` 与文件名一致；用 `codebuddy -r <id>` 复核（未登录时停在 auth 提示 = 已加载；提示 `No conversation found` = 没进对目录/文件名） |
 | `target-exists` | 目标已有该会话且非 append 场景；确认后加 `--force`（会备份） |
 | `unreadable-target` | 目标的既有正文**解不开**（坏行 / 压缩帧对不上）。写侧一律中止且一字不改 —— 把「读不懂」当成「没有历史」再整份重写，会真删掉用户历史。按消息里的路径修好或移走那个文件再重跑（`--force` 是显式授权的整份替换，会先备份） |

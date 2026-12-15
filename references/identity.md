@@ -180,6 +180,12 @@ originKey = "<origin.variant>:<origin.sessionId>"
 
 Codex 的 `compacted` 与 WorkBuddy 的 `cmp_` 按同一归一化口径往返，纯摘要在目标还原成原生边界。Codex 的加密压缩边界没有可移植明文，留在源端元数据。OpenCode v2 的普通 user 行可用摘要标签携带同轮的压缩片段。导入写后校验单独检查可移植摘要语义，差异判定与身份派生继续使用核心指纹。同源源副本可向核心前缀一致且用户块可一一对齐的保留者补压缩标记。见 `test/m91-compaction-normalization.test.mjs`。
 
+Codex 纯摘要在 rollout 中仅写 `compacted`，回读后仍为摘要正文与 `compact:true`，因此它继续参与所在轮的核心指纹。legacy 的 `context_compacted` 及分页的 `contextCompaction` 是宿主展示投影，不另计用户消息。旧版标签消息与其同时间、同正文边界之间若夹有用户消息投影，读侧仍只恢复一份摘要。
+
+Codex 的 `list()` 和 `read()` 使用一致的来源回退规则，内嵌 provenance 缺失时读取同名 `.session-sync.json`。这保证分页迁移后导入计划和正文读取使用同一 origin，避免同源会话被误判为新会话或身份冲突。此修复沿用原有 IR、核心指纹算法与身份派生规则。
+
+2026-12-15 的隔离验证覆盖一份含 63 轮和 13 处明文摘要的真实 WorkBuddy 会话。原始来源、Codex 修复前备份经新版 reader 回读、修复后记录及正常重新导入的核心指纹逐轮一致，摘要正文及位置一致。经 OpenCode、Qoder、MiniMax、Antigravity 和 WorkBuddy 回导 Codex 均为 `skip`。部分目标会规范空白，跨宿主逐字节相同不在该结果的保证范围内。相关测试文件 m20、m51、m88、m91、m92 共 77 项通过，其中 m91 的六变体矩阵覆盖创建、追加、回导及重复导入。该结果验证同步一致性，桌面实际续写仍以宿主请求取证为准。
+
 验证：`test/m37-turn-boundary.test.mjs`（三类形状逐一回读 + 轮首附件的 18 目标全矩阵 + 归位边界）
 + `test/m7-matrix.test.mjs`（源里带多段用户文本，17 个目标逐个比对核心指纹）
 + `test/m88-opencode-compaction.test.mjs`（剥壳单元 + 三种表示核心相等 + 混排收敛 + 写侧行形状

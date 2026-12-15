@@ -1049,6 +1049,10 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 
 **【源码】【真机】明文压缩摘要。** `compacted.payload.message` 可保存明文摘要。Codex CLI 0.169.1 对照实测：`replacement_history` 只存摘要时，续写请求从摘要开始，接上后续消息，旧上下文未进入模型请求。桌面续写仍待取证【待证 待证-codex-4】。
 
+**【实现】【真机】导入摘要与分页投影。** 纯摘要由 writer 仅写 `compacted`，legacy 回放补 `event_msg/context_compacted`。混排真实文本或含附件时使用带摘要片段标签的普通消息。旧版同时写出的 `<cb_summary>` 用户消息会形成蓝色用户气泡，不能只靠后面的 `compacted` 消除。2026-12-15 对一份已分页的 63 轮会话定点修复了 13 处重复摘要，保留边界正文并同步分页项、轮次字节偏移和投影游标。宿主 `thread/read` 确认原 `userMessage` 项改为 `contextCompaction`。此次是带备份的存量数据修复，常规导入尚不提供该分页记录的自动升级。
+
+**【实现】分页后的来源回读。** `list()` 与 `read()` 都优先读取 rollout 内嵌来源，缺失时回退同名 `.session-sync.json`，避免宿主迁移后仅正文读取保留 origin、计划索引却丢失身份。分页中的 `item_completed/UserMessage` 属于消息投影，旧摘要镜像去重须跨过该投影。回归见 `test/m91-compaction-normalization.test.mjs`，桌面模型续写的取证范围仍见【待证 待证-codex-4】。
+
 **【真机】导入会话头。** 首行 `session_meta.payload` 必须带 `originator`、`cli_version`。
 本机 0.169.1 的 `thread/read` 对缺少这些字段的导入文件返回 `does not start with session metadata`。
 
