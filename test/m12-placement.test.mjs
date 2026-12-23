@@ -170,6 +170,7 @@ test('resolvePlacement：shared 桶是常量目录，不随 targetId 变', () =>
     zcode: 'C:/TestHome/.zcode/workspace/default',
     dsh: 'C:/TestHome/Documents/deepseek-harness/default-workspace',
     opencode: 'C:/TestHome',
+    antigravity: 'C:/TestHome/.gemini/antigravity',
   };
   for (const [variant, want] of Object.entries(cases)) {
     const a = resolvePlacement(s, variant, ctx, { targetId: 'one' });
@@ -182,7 +183,7 @@ test('resolvePlacement：shared 桶是常量目录，不随 targetId 变', () =>
 
 test('resolvePlacement：none 桶 + 未给 --cwd → requires-cwd，directory 为 null（D4）', () => {
   const s = src({ cwd: '', scope: 'none', createdAt: Date.UTC(2026, 9, 8) });
-  for (const variant of ['claude', 'pi', 'cursor', 'antigravity', 'cline', 'kilo', 'roo', 'freebuff']) {
+  for (const variant of ['claude', 'pi', 'cursor', 'cline', 'kilo', 'roo', 'freebuff']) {
     const p = resolvePlacement(s, variant, ctx, { targetId: 'T' });
     assert.equal(p.source, 'requires-cwd', variant);
     assert.equal(p.directory, null, variant);

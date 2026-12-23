@@ -67,6 +67,33 @@ test('链上的可执行文件路径能定豆包；判出来后写入仍被拒�
   assert.equal(fake.state, 'unknown', `近似路径被当成豆包：${JSON.stringify(fake)}`);
 });
 
+test('Antigravity 可由 S1 环境变量（含 sessionId）或 S2 祖先进程链识别，且严格整段匹配', () => {
+  const home = tmpHome('antigravity-detect');
+  const s1 = detectHost(ctxOf(home, {
+    env: { ANTIGRAVITY_AGENT: '1', ANTIGRAVITY_CONVERSATION_ID: '07e451ea-3b22-4b44-b7dc-2a5ba7138174' },
+    chain: [{ pid: 10, exe: 'C:\\Users\\t\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe' }],
+  }), { entry: true });
+  assert.equal(s1.state, 'identified');
+  assert.equal(s1.variant, 'antigravity');
+  assert.equal(s1.confidence, 'env');
+  assert.equal(s1.sessionId, '07e451ea-3b22-4b44-b7dc-2a5ba7138174');
+  assert.ok(!('chain' in s1));
+
+  const s2 = detectHost(ctxOf(home, {
+    chain: [
+      { pid: 11, exe: 'C:\\windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' },
+      { pid: 12, exe: 'C:\\Users\\t\\AppData\\Local\\Programs\\antigravity\\resources\\bin\\language_server.exe' },
+      { pid: 13, exe: 'C:\\Users\\t\\AppData\\Local\\Programs\\antigravity\\Antigravity.exe' },
+    ],
+  }), { entry: true });
+  assert.equal(s2.state, 'identified');
+  assert.equal(s2.variant, 'antigravity');
+  assert.equal(s2.confidence, 'entry');
+
+  const fake = detectHost(ctxOf(home, { chain: [{ pid: 14, exe: 'D:\\tools\\notantigravity\\Antigravity.exe' }] }), { entry: true });
+  assert.equal(fake.state, 'unknown');
+});
+
 test('S1 只到家族级时入口证据可以细化；S1 已定身份时入口不得推翻（R2）', () => {
   const home = tmpHome('refine');
   seedPidFile(home, '.workbuddy-ai', 4242, '.workbuddy-ai');

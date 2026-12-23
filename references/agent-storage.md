@@ -798,14 +798,14 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 会话边界 | 一会话 = 一个 `<uuid>.db` 文件 | 【真机】 |
 | 会话 ID 形态 | 36 位标准带连字符 UUID（db 文件名与摘要库 `conversation_id` 均为带连字符 UUID，不可裸用 32 位 hex） | 【真机】 |
 | 命名与目录派生 | 会话库平铺，不按日期或项目分层 | 【真机】 |
-| 非项目桶 | —（无） | 【真机】 |
+| 非项目桶 | —（无独立目录桶；桌面 Hub 在库内以 `project_id = outside-of-project` + `workspace_uris = ''` 表示，见 V8） | 【真机】 |
 
 ### V5 存储格式与编码
 
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
 | 正文格式 | SQLite（Hub 活库启用 WAL 日志模式且须置 `PRAGMA user_version = 1`；`user_version = 0` 会被 `language_server` 报 `trajectory db is not initialized` 并跳过）；`steps.step_payload` / `metadata` / `task_details` 是 **protobuf 二进制**。新库按 step_type 把正文放在不同子消息；早期版本在 protobuf 外壳里内嵌可读 JSON | 【真机】 |
-| 编码与加密 | 新库 protobuf：`step_payload` `f1=step_type` / `f4=status(3=DONE,5=CLEARED)` / `f5=metadata(f3=source: 4=USER_EXPLICIT, 2=MODEL, 5=SYSTEM)` / `f19=CortexStepUserInput`（`f2=user_response` 文本、`f3=TextOrScopeItem{f1:text}`，不可将 `f3` 写成裸字符串）/ `f20=助手`（`f1=正文,f3=thinking,f7=tool_call`）/ `f30=CortexStepCheckpoint`（`step_type=23`，上下文压缩边界：`f1=checkpoint_index`、`f5=session_summary`、`f9=intent_only`、`f11=included_step_index_start`、`f12=included_step_index_end`、`f24=render_latest_checkpoint`、`f19=user_requests` / `f30=captured_user_requests{f1:text}`）/ `f140=CortexStepGeneric`（`step_type=132` 时 `f1=args{f1:key,f2:val}`、`f2=GenericStepResult{f1:result}`）；`metadata.f20=SourceTrajectoryStepInfo`（`f1=trajectory_id,f2=step_index,f3=metadata_index,f4=cascade_id`，`cascade_id` 在 `f4` 而非 `f2`）。step_type 14=用户、15=助手、23=检查点（压缩边界）、132/21=工具回执。老库内嵌 JSON 与旧 `.pb` 加密 结论（熵 7.999，无 zstd/gzip/brotli 头，双副本仅约 0.4% 相同）不变 | 【源码】／【真机】 |
+| 编码与加密 | 新库 protobuf：`step_payload` `f1=step_type` / `f4=status(3=DONE,5=CLEARED)` / `f5=metadata(f3=source: 4=USER_EXPLICIT, 2=MODEL, 5=SYSTEM)` / `f19=CortexStepUserInput`（`f2=user_response` 文本、`f3=TextOrScopeItem{f1:text}`，不可将 `f3` 写成裸字符串）/ `f20=助手`（`f1=正文,f3=thinking,f7=tool_call{f1:id,f2:name,f3:args_json}`）/ `f30=CortexStepCheckpoint`（`step_type=23`，上下文压缩边界：`f1=checkpoint_index`、`f5=session_summary`、`f9=intent_only`、`f11=included_step_index_start`、`f12=included_step_index_end`、`f24=render_latest_checkpoint`、`f19=user_requests` / `f30=captured_user_requests{f1:text}`）/ `f140=CortexStepGeneric`（`step_type=132` 时 `f1=args{f1:key,f2:val}`、`f2=GenericStepResult{f1:result}`）；`metadata.f20=SourceTrajectoryStepInfo`（`f1=trajectory_id,f2=step_index,f3=metadata_index,f4=cascade_id`，`cascade_id` 在 `f4` 而非 `f2`）。`tool_call.f3`（`args_json`，含 `f20.f7` 与 `metadata.f4`）在构造模型请求时由 Go 反序列化为 `map[string]interface{}`，因此必须是可解析为 JSON 对象（`{...}`）的文本（原生步骤 `f20.f7.f3` 恒为 JSON 对象，`metadata.f4.f3` 为 JSON 对象或省略；不可写入 JSON 字符串字面量 `"..."`、数组或标量）。step_type 14=用户、15=助手、23=检查点（压缩边界）、132/21=工具回执。老库内嵌 JSON 与旧 `.pb` 加密 结论（熵 7.999，无 zstd/gzip/brotli 头，双副本仅约 0.4% 相同）不变 | 【源码】／【真机】 |
 | 压缩与多帧 | —（无） | 【真机】 |
 | 解码要点 | `metadata.f1` 等时间戳为标准 `google.protobuf.Timestamp`（`f1=秒` + `f2=纳秒 0..999_999_999`，与摘要库文本时间 7 位小数同源，非 100ns ticks）；`f140` 优先提取 `CortexStepGeneric.f2.f1` 输出正文；`step_type=23` 仅 `status=3` 且 `intent_only` 为假且 `session_summary` 非空时构成上下文压缩边界（`status=5` 为已清理旧检查点，初始步 `intent_only=true` 仅记录用户意图不作压缩边界）；`gen_metadata` 同为 protobuf，未展开；旧 `.pb` 仅 FTS 表有片段文本 | 【源码】／【真机】 |
 
@@ -862,7 +862,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 规格项 | 内容 | 证据 |
 | --- | --- | --- |
 | 存储实体 | 关键表 / 列：`steps.step_payload`（步骤二进制）、`metadata`、`task_details`、`trajectory_meta`、`trajectory_metadata_blob`（工作区与根元信息 protobuf），逐列结构见下方表结构 | 【真机】 |
-| 关键列与约束 | 已从 `language_server` 二进制描述符实证步骤与摘要 protobuf 字段契约；Hub 会话库必须设置 `PRAGMA user_version = 1` 且写齐 `steps` / `trajectory_meta` / `trajectory_metadata_blob`（`id='main'`） | 【源码】／【真机】 |
+| 关键列与约束 | 已从 `language_server` 二进制描述符实证步骤与摘要 protobuf 字段契约；Hub 会话库必须设置 `PRAGMA user_version = 1` 且写齐 `steps` / `trajectory_meta` / `trajectory_metadata_blob`（`id='main'`）；非项目会话的 `trajectory_metadata_blob` 与 `raw_summary` 省略工作区字段（`f1`/`f7`/`f9`）且 `f18='outside-of-project'`，`conversation_summaries` 置 `project_id='outside-of-project'`、`workspace_uris=''`，`conversations_fts` 置空 `workspace`/`project` | 【源码】／【真机】 |
 | 标题落点 | 标题不在会话单库内，落在摘要库 `conversation_summaries.title`、`raw_summary.f1` / `f15.f1`、`conversations_fts`（`chunk_index = -1` 元数据行）及 `<hub根>/annotations/<id>.pbtxt`（`title:"..."`） | 【真机】 |
 
 ### V7 可见性与索引契约
@@ -872,7 +872,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 列表来源 | CLI：`conversations/` 目录枚举 + `history.jsonl`；桌面 Hub：磁盘主表 `conversation_summaries.db`（`PRAGMA user_version = 3`，WAL）+ 运行时内存与快照缓存 `agyhub_summaries_proto.pb`（`reconcile` 校验并恢复摘要） | 【源码】／【真机】 |
 | 打开正文依赖 | CLI cwd 来自 `history.jsonl` 的 `workspace`；Hub 需同时具备有效会话库（`user_version >= 1`）、摘要行与注解文件：`raw_summary` 存 `CascadeTrajectorySummary` protobuf（含 `f1=title, f2=step_count, f3/f7/f10=Timestamp, f4=trajectory_id, f5=status, f9=workspaces, f15=annotations, f16=last_user_input_step_index, f17=trajectory_metadata, f22=4`），`last_user_input_step_index` 指向最后一条用户输入步（`step_type=14`）索引（无则 `-1`）；`conversations_fts` 每会话含一条 `chunk_index = -1` 元数据行（纳秒 `last_modified_time`/`last_step_created_at`、标题、工作区目录末段）与 `0..N` 文本分片行（时间戳置 `0`）；Hub 界面在常规视图下隐藏 `step_type=23`（仅调试模式展开），`language_server` 构造模型上下文时从最新有效检查点起算并跳过更早步骤，检查点摘要不进入 `conversations_fts.user_body` | 【源码】／【真机】 |
 | 标题裁决 | Hub 摘要库 `title` 列、`raw_summary`（`f1` / `f15.f1`）与 `<hub根>/annotations/<id>.pbtxt`（`title:"..."` + `last_user_view_time:{...}`）；`reconcile` 以 `annotations/<id>.pbtxt` 为注解权威，缺 `title` 时会将摘要行 `title` 与 `raw_summary.f15.f1` 清空；CLI 无标题实体 | 【真机】 |
-| 缺字段后果 | 会话库 `user_version = 0` 时 `language_server` 报 `trajectory db is not initialized` 并在 `reconcile` 与列表阶段跳过；`raw_summary` 缺失或 `conversation_id` 非带连字符 UUID 会阻碍摘要同步；运行中外部写盘在进程内存未触发 `reconcile` 刷新前可能需要重载宿主才能在侧栏刷新 | 【源码】／【真机】 |
+| 缺字段后果 | 会话库 `user_version = 0` 时 `language_server` 报 `trajectory db is not initialized` 并在 `reconcile` 与列表阶段跳过；`raw_summary` 缺失或 `conversation_id` 非带连字符 UUID 会阻碍摘要同步；处于有效上下文窗口内的 `tool_call` `args_json` 若不是 JSON 对象（例如写入了 JSON 字符串字面量 `"..."`），会话虽可列出和打开，但续写时 `CodeAssistClient.GenerateStream` / `modelapiccpa` 会在发起模型请求前报错 `invalid_argument: failed to unmarshal tool call arguments: json: cannot unmarshal string into Go value of type map[string]interface {}`；运行中外部写盘在进程内存未触发 `reconcile` 刷新前可能需要重载宿主才能在侧栏刷新 | 【源码】／【真机】 |
 
 ### V8 项目与工作区归属
 
@@ -881,7 +881,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 项目判定 | CLI 只有 `history.jsonl` 的 `workspace`；Hub 另有摘要库 `project_id` + `workspace_uris` | 【真机】 |
 | 会话归属键 | 会话 db 内不存归属字段；cwd 取自 `history.jsonl`（CLI）或 `workspace_uris`（Hub） | 【真机】 |
 | 项目注册表 | Hub 摘要库 `project_id`（如 `bab8d776-d38c-…`），无独立项目表 | 【真机】 |
-| 非项目会话 | `project_id = outside-of-project` / `workspace_uris = ''` | 【真机】 |
+| 非项目会话 | Hub：`project_id = outside-of-project` 且 `workspace_uris = ''`（`trajectory_metadata_blob` / `raw_summary` 不带工作区 URI）；CLI：`history.jsonl` 的 `workspace` 为空或未记录 | 【真机】 |
 | 项目显示名 | —（`app.asar` 主进程检索 rename / workspace 显示名零命中） | 【真机】 |
 
 ### V9 元数据与特殊会话
@@ -3264,6 +3264,15 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 标题裁决 | IndexedDB 缓存的 `name`（UTF-16LE）仅作可选增强；本地取 assignment 首块 | 【真机】 |
 | 缺字段后果 | 外部构造 `.sessions` 目录后：侧栏不列、缓存库无记录、宿主启动日志不扫该目录 | 【真机】 |
 
+外部写入的官方通道（不改变本地注册表结论）：客户端内置「AI 产品数据迁移 / 从其他 AI 应用导入」
+（`AgentAssetMigrationModule`），原生桥 `neotix.aiAssetMigration.{startAssetScan,uploadAssets,setAutoMigrationEnabled}`
+扫描本机来源产品 → 上传 → 生成云端会话；来源产品枚举含 Claude Code、Codex（显示为 ChatGPT）、Trae、
+Claude Cowork、WorkBuddy、千问办公，原生本地 provider 只含 Claude Code / Codex / Trae Work；
+云端接口为 `/alice/office/asset/import/*`，资产类型含 SESSION / PROJECT / SKILL / MCP / INSTRUCTION / MEMORY。
+导入不写本地 `.sessions`；自动同步配置下发与触发时机未实测 【待证 待证-doubao-7】；
+端到端导入结果（是否成为云会话 / 有无本地副本 / 能否续写）未取证 【待证 待证-doubao-8】；
+WorkBuddy / 千问办公 / Claude Cowork 的来源形态未取证 【待证 待证-doubao-9】。
+
 ### V8 项目与工作区归属
 
 | 规格项 | 内容 | 证据 |
@@ -3281,7 +3290,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 时间戳 | assignment 块头 `## [ISO8601]`（纳秒）与 `board.md` 的 `_最后更新：…Z_`；trajectory 行无时间戳，助手 / 工具轮挂前一条用户轮时间（推断值） | 【真机】 |
 | 多副本与去重 | 首轮用户消息在 assignment 与 trajectory 双份 → 按内容去重；多 agent 目录归一为一条会话 | 【真机】 |
 | 子代理与特殊会话 | `m_` / `o_` / `s_` 三类 agent 目录同构；main 的轮次作主线，organizer / subagent 归元数据；无 trajectory 的空 agent 目录跳过；`socket/briefing.md`、`socket/findings.jsonl` 为空文件 | 【真机】 |
-| 宿主迁移机制 | —（未见登记） | 【真机】 |
+| 宿主迁移机制 | 官方「AI 产品数据迁移 / 从其他 AI 应用导入」：原生扫描器（Claude Code / Codex / Trae Work）+ 云 API `/alice/office/asset/import/*`，导入为云端会话，不写本地 `.sessions` | 【源码】 客户端产物与原生二进制字符串；【真机】 宿主日志创建过 `AgentAssetMigrationModule` 并应用过服务端自动同步配置 |
 
 ---
 
@@ -3310,7 +3319,7 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 19. cursor | 不可写（新代 blob 链无安全构造路径） | — | — | — |
 | 20. codebuddy | UUID | `projects/<slug>/<sessionId>.jsonl` 追加历史项（正文不放宿主不认识的行，标记用 sidecar） | 标记走 sidecar 即刻意不依赖容忍性 | 【待证 待证-codebuddy-1】 未知历史项行的容忍性未取证（sidecar 策略规避中） |
 | 21. codebuddy-ide | conversationId | `<conversationId>/` 目录（`index.json` + `messages/*.json`）+ 工作区 `index.json` 的 `conversations[]` 登记 | 缺消息文件该条打不开 | 【待证 待证-codebuddy-ide-1】 未知字段的容忍性未取证 |
-| 22. doubao | 不可写（侧栏 = 云端 + IndexedDB 缓存，`.sessions` 不是会话注册表，外部写入三处 oracle 全阴性） | — | — | —（不写则无容忍性问题） |
+| 22. doubao | 不可写（侧栏 = 云端 + IndexedDB 缓存，`.sessions` 不是会话注册表，外部写入三处 oracle 全阴性；官方「AI 产品数据迁移」导入属云端会话，不写本地存储） | — | — | 【源码】 官方导入是云端会话创建，不依赖本地行容忍性；端到端效果【待证 待证-doubao-8】 |
 
 
 ## 待证项清单
@@ -3355,6 +3364,9 @@ reasoning，这里只补回宿主 canonical 格式，`format` 未知取 `'unknow
 | 待证-doubao-4 | doubao | 多 Profile 并存时的枚举边界（`Local State` 的 `profile.info_cache` 是否覆盖全部会话根） | 建第二个 Profile 产生一条会话后核对枚举结果 |
 | 待证-doubao-5 | doubao | 深度思考的推理内容是否落 trajectory | 开「深度思考」跑一轮，看行内是否出现推理类字段 |
 | 待证-doubao-6 | doubao | 图片 / 附件轮的表示（`attachments/` 何时有内容、行内如何引用） | 发一张图后看目录与 trajectory 行结构 |
+| 待证-doubao-7 | doubao | 官方「AI 产品数据迁移」自动同步的产品清单与触发时机（日志只见过一次服务端配置下发） | 触发一次自动同步或打开导入页，核对宿主日志的 Scheduled auto sync / Auto scan 行与实际导入结果 |
+| 待证-doubao-8 | doubao | 官方「从其他 AI 应用导入」端到端结果：导入会话是否成为云端会话、是否落 `.sessions` 本地副本、能否续写 | 用一份 Codex / Claude Code 探针会话在客户端触发导入，核对侧栏、`.sessions` 与对话正文 |
+| 待证-doubao-9 | doubao | WorkBuddy / 千问办公 / Claude Cowork 的来源形态与本地路径（原生 provider 只含 Claude Code / Codex / Trae Work） | 查客户端导入页与云端导出文件要求，或抓包确认 |
 
 ## 真机取证脚本清单（可复跑）
 
@@ -3372,3 +3384,4 @@ oracle 级 = 宿主自己的 CLI / GUI 能加载外部构造的内容。**新取
 | `test/real-host/codebuddy.mjs` | codebuddy | 镜像验收 + 宿主 CLI oracle（覆盖 append 与 relocate） |
 | `test/real-host/codebuddy-ide.mjs` | codebuddy-ide | 跨账号切换镜像验收（GUI 协同验收记录见 §21 V6） |
 | `test/real-host/doubao-q3.mjs` | doubao | 写侧可见性探针：种一枚原生形状会话 → 三处 oracle（IDB 列表缓存 + 宿主启动日志 + GUI 侧栏，GUI 需人工）→ 逐文件核对后回滚。全阴性 = `write: false` 的依据（见 §22 V7） |
+| `test/real-host/doubao-import-channel.mjs` | doubao | 只读复勘：核对官方「AI 产品数据迁移 / 从其他 AI 应用导入」的客户端接口、枚举、原生 provider、日志活动与本地来源产品数据（不触发导入） |

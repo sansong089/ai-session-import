@@ -192,6 +192,13 @@
 | E-KILO-TASKS | S1 | KILO_TASKS_DIR | — | product | 是 | kilo | 【源码】 |
 | E-CURSOR-TRACE | S1 | CURSOR_TRACE_ID | — | product | 是 | cursor | 【源码】 |
 | E-CURSOR-AGENT | S1 | CURSOR_AGENT | — | product | 是 | cursor | 【源码】 |
+| E-ANTIGRAVITY-AGENT | S1 | ANTIGRAVITY_AGENT | — | product | 是 | antigravity | 【真机】 |
+| E-ANTIGRAVITY-DATA | S1 | ANTIGRAVITY_APP_DATA_DIR | — | product | 是 | antigravity | 【真机】 |
+| E-ANTIGRAVITY-EXE | S1 | ANTIGRAVITY_AGENTAPI_EXE | — | product | 是 | antigravity | 【真机】 |
+| E-ANTIGRAVITY-LS | S1 | ANTIGRAVITY_LS_ADDRESS | — | product | 是 | antigravity | 【真机】 |
+| E-ANTIGRAVITY-CONV | S1 | ANTIGRAVITY_CONVERSATION_ID | — | instance | 否 | antigravity | 【真机】 |
+| E-ANTIGRAVITY-ROOT-CONV | S1 | ANTIGRAVITY_ROOT_CONVERSATION_ID | — | instance | 否 | antigravity | 【真机】 |
+| E-ANTIGRAVITY-TRAJ | S1 | ANTIGRAVITY_TRAJECTORY_ID | — | instance | 否 | antigravity | 【真机】 |
 | E-FORM-ANTIGRAVITY-CLI | S2 | `~/.gemini/antigravity-cli/` | — | form | 是 | antigravity | 【真机】 |
 | E-FORM-ANTIGRAVITY-IDE | S2 | `~/.gemini/antigravity-ide/`（宿主 paths.js 的 `IDE_NEW_DATA_DIR`） | — | form | 是 | antigravity | 【真机】 |
 | E-FORM-ANTIGRAVITY-DESKTOP | S2 | `<Programs>/antigravity/Antigravity.exe` | — | form | 是 | antigravity | 【真机】 |
@@ -212,6 +219,8 @@
 | E-ENTRY-DOUBAO-SHELL | S2 | 祖先进程 exe 在 `%LOCALAPPDATA%/Doubao/User Data/sandbox_runtime/bases/*/pwsh/` | 整段目录名 | product | 是 | doubao | 【待证 待证-doubao-7】 |
 | E-ENTRY-WB-PID-CN | S2 | `<home>/.workbuddy/cache/acc-product-config-v3-<祖先pid>-*.json`，其 `dataFolderName` 为 `.workbuddy` | 整段 | edition | 是 | workbuddy-cn | 【待证 待证-workbuddy-5】 |
 | E-ENTRY-WB-PID-INTL | S2 | `<home>/.workbuddy-ai/cache/acc-product-config-v3-<祖先pid>-*.json`，其 `dataFolderName` 为 `.workbuddy-ai` | 整段 | edition | 是 | workbuddy-intl | 【待证 待证-workbuddy-5】 |
+| E-ENTRY-ANTIGRAVITY-EXE | S2 | 祖先进程 exe = `<Programs>/antigravity/Antigravity.exe` | 整段 | product | 是 | antigravity | 【真机】 |
+| E-ENTRY-ANTIGRAVITY-LS | S2 | 祖先进程 exe = `<Programs>/antigravity/resources/bin/language_server(.exe)` | 整段 | product | 是 | antigravity | 【真机】 |
 
 **自造变量（宿主不认）**：`OPENCODE_DATA_DIR`、`CLINE_TASKS_DIRS`、`CODEBUDDY_EXTENSION_DATA/HISTORY`、
 `QODER_CN/INTL_REGISTRY_DB`、`WORKBUDDY_HOME` / `WORKBUDDY_AI_HOME`。它们仍以 S1 层登记（载体确实是环境变量），

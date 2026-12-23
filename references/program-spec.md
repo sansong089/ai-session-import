@@ -242,7 +242,8 @@ WorkBuddy 的 `transport`/`unread`/`thought_level` 就不在 baseline 里 ——
 
 - doubao 只读（写侧取证定案，见 [`agent-storage.md`](agent-storage.md) §22 V7）：侧栏 = 云端 + IndexedDB 缓存，
   本地 `.sessions` 只是 agent 运行时工作区、不是会话注册表；外部写入三处 oracle（GUI / 缓存库 / 启动日志）
-  全阴性 → 与 cursor 同档，不注册 writer。
+  全阴性 → 与 cursor 同档，不注册 writer。宿主另带官方「AI 产品数据迁移 / 从其他 AI 应用导入」通道
+  （原生扫描 → 上传 → 云端会话，不写本地 `.sessions`），不属于本程序的本地写入能力，仍不注册 writer。
 - 会话粒度落在 `.sessions/<chatId>`：多 agent 角色目录（`m_` main / `o_` organizer / `s_` subagent）归一为一条会话，
   main 的 trajectory 作主线，其余 agent 只进 `meta.agents` 名册；无 trajectory 的空 agent 目录跳过。
 - 首轮用户消息只在 `assignment.md`（不进 trajectory），第 2 轮起两边都有：先解析 assignment 的需求块
@@ -457,9 +458,9 @@ WorkBuddy 的 `transport`/`unread`/`thought_level` 就不在 baseline 里 ——
 - freebuff 宿主无 skill 机制：`install` 会在项目 `.agents/` 生成 TS 薄封装模板，不写宿主自己的技能目录。
 - kilo 写侧判代际：`kilo.db` 存在 → 只写库（不再产出任务目录）；否则写任务目录 + `taskHistory` 索引。旧版机器走旧契约、升级后自动切到库。两代存储都不在**且配置根也不在**时是第三态 `kilo-store-absent` —— 那是「这家没装」而不是「要新建」，只有这一态让 `canWrite` 返回 false，前两态照常写。
 - opencode v1 库不可写（会报 `session_v2-missing`）：可写性矩阵里的 opencode 指 v2 schema 的库；v1 形态只作读侧兼容。
-- antigravity Hub 写入遵循宿主 `language_server` 实证契约：目标会话 ID 纳入 `identity.UUID_FAMILY` 生成 36 位带连字符 UUID；单库创建/写入启用 WAL 并置 `PRAGMA user_version = 1`（缺之则宿主初始化校验报错 `trajectory db is not initialized` 并跳过该会话）；时间字段采用标准 `google.protobuf.Timestamp` 纳秒（`1e6` 换算毫秒）；`metadata.f20.f4` 写 `cascade_id`（`f2` 为 `step_index`）、`step_payload.f19.f3` 写 `TextOrScopeItem`、`f140` 写 `CortexStepGeneric`（读侧兼容旧简单字符串兜底）；`conversation_summaries` 同步生成 `raw_summary`（`CascadeTrajectorySummary` protobuf）与最后用户输入步下标 `last_user_input_step_index`（无则 `-1`）；`turnSteps` 若在 `tool_call` 之后直接遇到助手 `reasoning` / `message`（例如用户中断提示，中间无 `tool_result`），先 flush 当前带 `toolCalls` 的助手步再另起助手步，防止读回重排顺延引发 `verify` 失配。
+- antigravity Hub 写入遵循宿主 `language_server` 实证契约：目标会话 ID 纳入 `identity.UUID_FAMILY` 生成 36 位带连字符 UUID；单库创建/写入启用 WAL 并置 `PRAGMA user_version = 1`（缺之则宿主初始化校验报错 `trajectory db is not initialized` 并跳过该会话）；时间字段采用标准 `google.protobuf.Timestamp` 纳秒（`1e6` 换算毫秒）；`metadata.f20.f4` 写 `cascade_id`（`f2` 为 `step_index`）、`step_payload.f19.f3` 写 `TextOrScopeItem`、`f140` 写 `CortexStepGeneric`（读侧兼容旧简单字符串兜底）；`tool_call.f3`（`args_json`，含 `assistant.f7` 与 `metadata.f4`）必须写入可反序列化为 Go `map[string]interface{}` 的 JSON 对象（`toolCallArgsObject` 保留非数组对象、不拆 `{ value: X }` 包装，把裸字符串/数组/标量/`null` 统一包成 `{ value: input ?? null }` 以对齐 `ir.mjs` 的 `canonicalInput`，确保续写不报 `failed to unmarshal tool call arguments` 且跨宿主核心指纹收敛；`turnSteps` 同时把同 `callId` 的对象化入参关联到 `STEP_TOOL` 的 `metadata.f4` 与 `f140.f1`，孤儿 `tool_result` 用 `{}`）；`conversation_summaries` 同步生成 `raw_summary`（`CascadeTrajectorySummary` protobuf）与最后用户输入步下标 `last_user_input_step_index`（无则 `-1`）；`turnSteps` 若在 `tool_call` 之后直接遇到助手 `reasoning` / `message`（例如用户中断提示，中间无 `tool_result`），先 flush 当前带 `toolCalls` 的助手步再另起助手步，防止读回重排顺延引发 `verify` 失配。
 - antigravity 压缩边界保真（纳入 `verify.mjs` 的 `COMPACTION_TARGETS`）：纯压缩轮写宿主原生 `STEP_CHECKPOINT`（`step_type=23`、`status=3`、`metadata.f3=5`），`step_payload.f30` 填入 `checkpoint_index`、`included_step_index_start`、`included_step_index_end`、裸 `session_summary`（`f5`）、`render_latest_checkpoint=1` 与最近最多 10 条真实用户请求 `captured_user_requests`（追加模式从现库续接编号与起始下标）；摘要不写进 `conversations_fts.user_body`，也不算作 `last_user_input_step_index`。混排真实用户文本或含附件的轮次在 `STEP_USER` 内用 `<cb_summary>` 片段标记；读侧跳过 `status=5` 与 `intent_only` 检查点、将有效 `STEP_CHECKPOINT` 还原为 `compact:true` 用户轮（`list` 同口径计数），并通过 `src/text.mjs` 的 `splitCompactionSegments`（与 `opencode` 共用）在 `STEP_USER` 读回混排压缩片段。
-- antigravity Hub 写入与自愈：`projectIdFor` 按标准化路径相等匹配工作区 URI（拒绝子串误命中）并优先主桌面 `project_id`（非 CLI、行数最多）；写后同时落 `<hub根>/annotations/<id>.pbtxt` 的 `title:"..."`（append 仅补缺不覆写 `last_user_view_time`）并按宿主两层格式写 `conversations_fts`（`chunk_index=-1` 纳秒时间戳元数据行 + `chunk_index=0` 正文块）；`syncTitle` 同步摘要标题、FTS 标题与 `.pbtxt` 注解；`repair` 仅按 `.db.session-sync.json` sidecar 认领自有导入会话，清理双失孤儿 sidecar，恢复被 `reconcile` 清空的标题与 `raw_summary.f15.f1`/`.pbtxt` 注解并迁移旧单行 FTS，`relocate` 同步工作区 URI、`project_id`、无损补丁后的 `raw_summary`/`trajectory_metadata_blob` 与 FTS 元数据，`ensureIndex` 在 skip 分支触发同等自愈。
+- antigravity Hub 写入与自愈：`projectIdFor` 按标准化路径相等匹配工作区 URI（拒绝子串误命中）并优先主桌面 `project_id`（非 CLI、行数最多）；非项目会话（`scope='none'` 且走桶/无 `cwd`）写入宿主原生形态：`project_id='outside-of-project'`、`workspace_uris=''`、省略 `trajectory_metadata_blob.f1`/`f7` 与 `raw_summary.f9`/`f17.f1`/`f17.f7`、FTS `workspace=''`/`project=''`（不自造目录）；写后同时落 `<hub根>/annotations/<id>.pbtxt` 的 `title:"..."`（append 仅补缺不覆写 `last_user_view_time`）并按宿主两层格式写 `conversations_fts`（`chunk_index=-1` 纳秒时间戳元数据行 + `chunk_index=0` 正文块）；`syncTitle` 同步摘要标题、FTS 标题与 `.pbtxt` 注解；`repair` 仅按 `.db.session-sync.json` sidecar 认领自有导入会话，清理双失孤儿 sidecar，恢复被 `reconcile` 清空的标题与 `raw_summary.f15.f1`/`.pbtxt` 注解并迁移旧单行 FTS，同时通过无损 `patchProtoFields` 将自有导入库内历史 `steps` 中非 JSON 对象的 `tool_call` `args_json`（`assistant.f7` 与 `metadata.f4`）原地规范为 JSON 对象（不触碰原生会话与未知 protobuf 字段）；`relocate` 支持在项目工作区与 `outside-of-project` 之间无损双向迁移（已处于目标状态时返回 `unchanged: true` 避免空转），`ensureIndex` 在 skip 分支触发同等自愈。读侧仅在既无工作区 URI / `history.jsonl` 又非 `outside-of-project` 且无新 protobuf 步骤时才从 `step.blobs` 兜底提取 `cwd`，避免工具载荷中的 `cwd` 误覆盖原生非项目会话。
 - codex 项目注册同步：`registerThread` 与读侧 `projectRegistry` 同时对接 `state_<N>.sqlite` 的 `projects` + `project_roots` 与兼容 `.codex-global-state.json`（`local-projects` / `thread-project-assignments`），新版缺失项目自动创建且不污染 `switch-account`（切账号仍按安装共享项目、只改 `threads.creator_*`）。
 - zcode 与 freebuff 项目落点：zcode `upsertTaskRow` 与 `ensureIndex` 自动在 `v2/tasks-index.sqlite` 的 `projects` + `project_roots` 按 `root_path` 匹配或新建项目并回填 `tasks.project_id` / `root_path` / `host_id`；`ensureProjectRow` 查询 `hosts` 表优先锁定 `host_id = 'local'` 或 `kind = 'local'`（绝不挂到 `'server'` 远端 host）；`upsertTaskRow` 写入 `provider = 'glm'` 并按实际列裁剪写入 `cli_created_at` / `cli_updated_at` / `cli_deleted = 0`，对齐宿主桌面任务列表查询口径。freebuff `relocate` 与重写路径同步更新 `run-state.json` 的 `projectRoot`/`cwd` 并补登 `recent-projects.json`。
 - 写前备份、复合键 WHERE、db 写入按实际列裁剪、标题单一通道等统一机制见 §0.5 / §0.6。
@@ -646,8 +647,8 @@ zcode / minimax 本轮由只读转为可写，取证结论见 [`agent-storage.md
 | 形态 | 含义 | 变体 |
 | --- | --- | --- |
 | `generated` | 每会话一个互不重叠的子目录 | codex `<桶根>/<源日期>/<slug(targetId)>`、workbuddy `<home>/WorkBuddy[ AI]/<hyphen6>`、minimax `~/.minimax/sessions/<id>/workspace`（键是 ID 不含日期）、mimo `~/XiaomiMiMoProjects/.mimo-sessions/<Y>/<M>/<D>/<slug>`、qoder `~/Documents/Qoder[CN]/<源日期>/<targetId 前 12>`（与现网 12 hex 叶子同形） |
-| `shared` | 所有非项目会话共用一个固定目录（搬迁只改归属字段，绝不 move 目录） | zcode `~/.zcode/workspace/default`、dsh `~/Documents/deepseek-harness/default-workspace`、opencode `bucketRoot = home` |
-| `none` | 宿主结构上没有非项目落点 → 不兜底、不造目录，标 `requires-cwd` 让调用方补 `--cwd` | claude、codebuddy、codebuddy-ide、pi、antigravity、cursor、cline、kilo、roo、freebuff、doubao |
+| `shared` | 所有非项目会话共用一个固定目录或库内统一非项目形态（搬迁只改归属字段，绝不 move 目录） | zcode `~/.zcode/workspace/default`、dsh `~/Documents/deepseek-harness/default-workspace`、opencode `bucketRoot = home`、antigravity `bucketRoot = ~/.gemini/antigravity`（库内 `project_id='outside-of-project'` + `workspace_uris=''`） |
+| `none` | 宿主结构上没有非项目落点 → 不兜底、不造目录，标 `requires-cwd` 让调用方补 `--cwd` | claude、codebuddy、codebuddy-ide、pi、cursor、cline、kilo、roo、freebuff、doubao |
 
 各家判据（宿主侧实测依据见 [`agent-storage.md`](agent-storage.md) 对应变体 V8；`--limit`/`--json` 里对应 `scope` / `scopeReason`）：
 
@@ -664,12 +665,13 @@ zcode / minimax 本轮由只读转为可写，取证结论见 [`agent-storage.md
 | qoder | jsonl 首行 `workspace-directories` + 逐行 `cwd`；`project_uri` 为空也算 | 登录态确凿（`account_profiles`、`qoder-data.v1.ext.json` 的 `.accounts` 两份档案、`~/.qoder-cn/.models/<account-uuid>/` 按账号目录），但**现行注册表 `chat_sessions` 没有账号列**（实测百余行，`owner_session_id` 全空、`registration_json` 全 NULL），`workspaces` 也没有 → **不可切**。带 `user_id` 的是上一代 `%APPDATA%/QoderCN/SharedClientCache/cache/db/local.db`（数十行同一 uid，mtime 停在 2026-10-15 已不再被写），读侧只在它存在时用它补账号 |
 | cline/roo | 任务目录里没有 cwd（读回恒为空）→ 一律非项目 | 无 |
 | kilo | 「非项目」= 记录 `workspace:""`（空 workspace 跨工作区可见），不是目录概念 | 无（`workspace` 字段是目录，不是账号） |
-| claude / pi / antigravity / cursor / freebuff | cwd 非空且不是各家内部路径 → 项目；空 → 非项目。**五家均实测无桶**：claude `default` 0 命中、pi `--default--` 0 命中、cursor 列表源是 `state.vscdb` KV、antigravity `<uuid>.db` 平铺且 3/5 条 `cwd=''` | freebuff 有 `~/.config/manicode/credentials.json`（profile→id/email）但会话无归属列 → 不可切；其余四家未发现账号身份落点 |
+| antigravity | Hub `project_id = 'outside-of-project'` 且 `workspace_uris = ''`（不以步骤载荷里的 JSON `cwd` 覆盖）；或 `cwd` 为空 | 未发现账号身份落点 |
+| claude / pi / cursor / freebuff | cwd 非空且不是各家内部路径 → 项目；空 → 非项目。**四家均实测无桶**：claude `default` 0 命中、pi `--default--` 0 命中、cursor 列表源是 `state.vscdb` KV、freebuff 项目选择器只认 `recent-projects.json` | freebuff 有 `~/.config/manicode/credentials.json`（profile→id/email）但会话无归属列 → 不可切；其余三家未发现账号身份落点 |
 | doubao | reader 显式信号 `scope='none'`（agent 模式会话是云端聊天；cwd 来自 Preferences 的 workspace 映射，无映射留空）→ 一律非项目 | 云端账号；本地 `.sessions` 树无账号维度 → **不可切**（当前账号 uid 的读取来源待证，见 agent-storage §22 V2） |
 
 读侧一律**不按账户过滤**（全量导入），写侧统一归目标宿主当前登录账号。
-`switch-account` 的两条硬口径（用户 2026-12-04 定）：
-① **一定是同一个 app 内部的事** —— `--into` 只接受一个变体，codebuddy-ide 的 `--ide` 也只允许会话本来就在的那一层；跨 app 一律 `cross-app-refused`，a app → b app 是 `import` 的活。
+`switch-account` 的两条硬口径（用户 2026-12-04 定；2026-12-22 收敛「切会话」语义）：
+① **一定是当前 agent（同一个 app）内部、不同账号之间的事** —— 「切会话」严格限定为此场景；`--into` 只接受一个变体且应指向当前 agent，codebuddy-ide 的 `--ide` 也只允许会话本来就在的那一层；跨 agent 不支持切会话，一律 `cross-app-refused`，a app → b app 是 `import` 的活（skill 流程须按 §1.1 明确引导模型分流）。
 ② **纯挂载变化** —— 只 move 不 copy（不造出第二份会话）、不改会话历史正文（CodeBuddy 的会话 `index.json` + `messages/*`、Codex 的 rollout/`.jsonl.zst` 逐字节不变）；改的只是「这条挂在谁名下」的登记（列 / 目录坐标 / 工作区索引）。
 ③ **不支持外围按账号状态缓存** —— `import` 与 `switch-account` 均不读取、不迁移、不修改各宿主的个人偏好、侧栏快照、模型/运行时目录等外围按账号缓存（如 WorkBuddy `<uid>/sidebar-list-snapshot.json` 与 `user-<uid>-personal/`、Codex `electron-owner-atoms:*`、Qoder `.models/` / `agent_runtimes` / `rc_ingress_environments`、CodeBuddy `inspiration/`、MiniMax `project-aliases`、ZCode `credentials.json` 中的 `project-key-location`），仅处理会话正文及其必需的项目/列表索引。
 「有登录态」与「会话按账号分区」是两件事，决定 `switch-account` 能不能做的只有后者：

@@ -22,12 +22,11 @@ const all = Object.keys(VARIANTS);
 const readonly = all.filter((v) => !writable.has(v));
 const family = (v) => v.replace(/-(cn|intl)$/, '');
 
-test('变体数：三份文档都必须等于注册表条目数', () => {
+test('变体数：宿主规格与 README 都必须等于注册表条目数', () => {
   const n = all.length;
   assert.equal(n, 21, '注册表变体数变了就得同步改这份测试与文档');
   assert.ok(agentSpec.startsWith(`# ${n} 个变体`), `agent-storage.md 标题：${agentSpec.slice(0, 30)}`);
-  assert.ok(skill.includes(`支持 ${n} 个变体`), 'SKILL.md 的「支持 N 个变体」过期');
-  assert.ok(skill.includes(`${n} 个变体（含各变种）`), 'SKILL.md 的变体数过期');
+  assert.ok(readme.includes(`**${n} 个 agent 变体**`), 'README 的变体数过期');
 });
 
 test('可写性汇总：数量与名单都必须由 WRITABLE_VARIANTS 派生', () => {
@@ -110,7 +109,7 @@ test('README 换账号段与 SKILL 能力边界都要按 partition 名单说话'
   for (const v of PARTITIONED_VARIANTS) {
     assert.ok(sec.includes(aliases[v] ?? v), `README 换账号段没提 ${v}`);
   }
-  assert.ok(skill.includes(`只有 ${PARTITIONED_VARIANTS.length} 个变体可做`), 'SKILL.md 的「换账号可做数量」过期');
+  assert.ok(skill.includes(`切会话仅 ${PARTITIONED_VARIANTS.length} 家支持`), 'SKILL.md 的「切会话可做数量」过期');
 });
 
 test('references/cli.md 的 switch-account 写入动作表要覆盖每个 partition 变体', () => {
@@ -118,5 +117,32 @@ test('references/cli.md 的 switch-account 写入动作表要覆盖每个 partit
   assert.ok(sec, 'cli.md 缺 switch-account 小节');
   for (const v of PARTITIONED_VARIANTS) assert.ok(sec.includes('`' + v + '`'), `按宿主动什么表缺 ${v}`);
   assert.match(sec, /codebuddy-ide[\s\S]{0,600}?补[^\n]*project|会补 project/, '必须写清 codebuddy-ide 切换时要补项目（用户提的那个坑）');
+});
+
+test('切会话语义边界：SKILL.md 必须明确引导「当前 agent 内换账号」与「跨 agent 导入」分流', () => {
+  const route = skill.split('## 1. 先分流，再动手')[1]?.split(/^---$/m)[0] ?? '';
+  assert.ok(route, 'SKILL.md 缺「先分流，再动手」');
+  assert.match(route, /切会话\s*=\s*当前 agent 内、不同账号之间/, '必须把切会话限定为当前 agent 内不同账号之间');
+  assert.match(route, /跨 agent，不是切会话/, '必须明确跨 agent 不是切会话');
+  assert.match(route, /switch-account/, '切会话必须指到 switch-account');
+  assert.match(route, /import/, '跨 agent 必须指到 import');
+  assert.match(skill, /## 3\. 切会话流程/, '必须有独立的切会话流程');
+  assert.match(readme.split('## 换账号')[1]?.split(/^---$/m)[0] ?? '', /严格限定/, 'README 换账号段必须写清严格限定');
+  assert.match(cliDoc.split('## switch-account')[1]?.split(/^---$/m)[0] ?? '', /不支持跨 agent/, 'cli.md 必须写清不支持跨 agent');
+});
+
+test('SKILL.md 只放模型执行流程，开发规则归根目录 AGENTS.md', () => {
+  const devMarkers = [
+    '协议先行', '改前必读', '改后必写', 'V1–V9', '九维度', '待证项清单',
+    'test/m74', 'test/m52', 'test/m37', 'src/', 'O_APPEND', 'busy_timeout',
+    'sqlite', 'SQLite', 'md5(', 'creator_user_id', 'account-snapshot.json',
+  ];
+  for (const m of devMarkers) {
+    assert.ok(!skill.includes(m), `SKILL.md 混入开发/规格内容：${m}`);
+  }
+  const rules = read('AGENTS.md');
+  for (const m of ['协议先行', '改前必读', '改后必写', 'V1–V9', '待证项清单', 'form-ambiguous', '不写多份', '轮次边界保真']) {
+    assert.ok(rules.includes(m), `AGENTS.md 缺开发规则：${m}`);
+  }
 });
 

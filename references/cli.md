@@ -53,7 +53,7 @@ ai-session-import detect [--json] [--data-root <变体>=<目录>,...]
 ai-session-import accounts [--into <变体,...|auto>] [--json]
 ```
 
-**只读**。逐变体输出账号模型与本机实测到的账号，是 `switch-account` 的前置（36 位 uid 没人记得住）。
+**只读**。逐变体输出账号模型与本机实测到的账号，是「切会话」（`switch-account`，仅限当前 agent 内换账号）的前置（36 位 uid 没人记得住）。
 
 - `accountModel`：
   - `partition` —— 会话/项目的可见性按账号分区，**可以切**：`codebuddy-ide`、`codex`、`workbuddy-cn`、`workbuddy-intl`
@@ -258,13 +258,13 @@ ai-session-import switch-account --into <变体> --id <会话id,...> --account <
                             [--lock-timeout <ms>] [--no-lock] [--json]
 ```
 
-在**同一个 app 内部**把一条已存在的会话换挂到另一个登录账号。与 `import --account` 是两件事：后者只决定「这次写入的新行归谁」，
+**「切会话」专用命令**：在**当前 agent（同一个 app）内部**把一条已存在的会话换挂到另一个登录账号，**不支持跨 agent**；跨 agent 换工具继续聊由 `import` 支持。与 `import --account` 是两件事：后者只决定「这次写入的新行归谁」，
 本命令改的是宿主里已有数据的归属。
 
 两条硬口径（写侧与编排层都按它收敛）：
 
-1. **同一 app 内部。** `--into` 只接受**一个**变体，给多个直接 `cross-app-refused`（并指路 `import --from a --into b`）；
-   `codebuddy-ide` 的 `--ide` 指向另一个 IDE 层（CodeBuddyIDE ↔ VSCode 是两个 app）同样 `cross-app-refused`。a app → b app 是 `import` 的活。
+1. **当前 agent 内、不同账号之间。** `--into` 只接受**一个**变体且应指向当前 agent，给多个直接 `cross-app-refused`（并指路 `import --from a --into b`）；
+   `codebuddy-ide` 的 `--ide` 指向另一个 IDE 层（CodeBuddyIDE ↔ VSCode 是两个 app）同样 `cross-app-refused`。a app → b app 不是切会话，是 `import` 的活。
 2. **纯挂载变化：只 move 不 copy，不改会话历史正文。** 账号是目录层的那家会**搬**会话目录，源侧必须清空（落盘后做 `source-residue` 校验），
    绝不造出第二份会话；账号是列的那两家只 `UPDATE` 归属列。会话历史正文（CodeBuddy 的会话 `index.json` + `messages/*`、Codex 的 rollout / `.jsonl.zst`）
    **一个字节都不改** —— 不重写、不解压重压。项目坐标沿用源副本那个 `md5(cwd)` 键，不按 `--cwd` 重算（换项目不是换账号）。

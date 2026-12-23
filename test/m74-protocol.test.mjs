@@ -18,7 +18,6 @@ const read = (p) => fs.readFileSync(p, 'utf8');
 const exists = (p) => fs.existsSync(p);
 const spec = read('references/agent-storage.md');
 const program = read('references/program-spec.md');
-const skill = read('SKILL.md');
 const readme = read('README.md');
 
 const DIMS = ['V1', 'V2', 'V3', 'V4', 'V5', 'V6', 'V7', 'V8', 'V9'];
@@ -207,12 +206,10 @@ test('职责纯净：A 不混入本程序符号，B 不混入验证状态标记'
   assert.ok(!/本机实测|现网 \d+|mtime 停/.test(spec), '规格文档不得记录取证环境快照');
 });
 
-test('「改前必读 / 改后必写」规则必须在 SKILL.md 与 README 里，且维度骨架不回退', () => {
-  assert.ok(skill.includes('references/agent-storage.md'), 'SKILL.md 缺宿主规格引用');
-  assert.ok(skill.includes('协议先行'), 'SKILL.md 缺「协议先行」规则');
+test('「改前必读 / 改后必写」规则必须在 README 里，且维度骨架不回退', () => {
   assert.ok(readme.includes('references/agent-storage.md'), 'README 缺宿主规格引用');
   assert.ok(readme.includes('改前必读') || readme.includes('先读'), 'README 缺「改前必读」规则文本');
-  for (const [file, text] of [['SKILL.md', skill], ['README.md', readme], ['host-onboarding.md', read('references/host-onboarding.md')]]) {
+  for (const [file, text] of [['README.md', readme], ['host-onboarding.md', read('references/host-onboarding.md')]]) {
     assert.ok(!/V1–V8\b|八维度|八个维度|八节/.test(text), `${file} 还停在旧的八维度骨架`);
     assert.ok(/V1–V9|九维度|九节/.test(text), `${file} 缺九维度骨架措辞`);
   }

@@ -16,6 +16,7 @@ import {
   encodeStep, decodeStepRow, encodeWorkspaceBlob, decodeWorkspaceBlob, workspaceUriOf,
   pbDecode, pbVar, pbStr, pbMsg, pbBytes, pbTimestamp, fieldBuf, fieldNum, fieldStr, allBuf,
   STEP_USER, STEP_ASSISTANT, STEP_TOOL, STEP_CHECKPOINT, STEP_SOURCE_SYSTEM, STEP_STATUS_CLEARED,
+  patchProtoFields,
 } from '../src/readers/antigravity-proto.mjs';
 
 function tmpRoot(name) {
@@ -482,6 +483,175 @@ test('antigravity compaction：纯压缩轮写 STEP_CHECKPOINT(23)，跳过 CLEA
     assert.equal(back2.turns.length, 4);
     assert.deepEqual(sessionCoreFingerprints(back2), sessionCoreFingerprints(extended));
     assert.equal(verifyImported({ readSession: (v, sid) => antigravityReader.read(ctx, sid), variant: 'antigravity', sessionId: id, expectSource: extended, mode: 'append', fromTurnIndex: 3 }).ok, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('antigravity writer：非对象 tool_call.input（裸串/数组/null/{value}）必须序列化为 JSON 对象且与 STEP_TOOL 同步，指纹收敛', () => {
+  const root = tmpRoot('ag-tool-args');
+  try {
+    seedHub(root);
+    const ctx = ctxFor(root);
+    const id = '77777777-8888-4999-8aaa-bbbbbbbbbbbb';
+    const t0 = Date.parse('2026-12-15T01:00:00Z');
+    const src = makeSession({
+      id: 'codex-src',
+      variant: 'codex',
+      title: '非对象入参工具调用',
+      cwd: 'D:\\00-lk-agent',
+      createdAt: t0,
+      updatedAt: t0 + 5000,
+      turns: [
+        {
+          index: 0,
+          role: 'user',
+          startedAt: t0,
+          items: [
+            messageItem('user', '跑一下命令', t0),
+            toolCallItem('call_str', 'exec', 'text(await tools.exec_command({cmd:"ls"}))', t0 + 100),
+            toolResultItem('call_str', 'exec', 'ok', 'fileA', t0 + 200),
+            toolCallItem('call_arr', 'batch', ['a', 'b'], t0 + 300),
+            toolResultItem('call_arr', 'batch', 'ok', 'done', t0 + 400),
+            toolCallItem('call_null', 'ping', null, t0 + 500),
+            toolResultItem('call_null', 'ping', 'ok', 'pong', t0 + 600),
+            toolCallItem('call_wrapped', 'exec', { value: 'pwd' }, t0 + 700),
+            toolResultItem('call_wrapped', 'exec', 'ok', 'D:/00-lk-agent', t0 + 800),
+            toolResultItem('call_orphan', 'orphan', 'ok', 'orphan-out', t0 + 900),
+          ],
+        },
+      ],
+    });
+    const wr = antigravityWriter.write(ctx, {
+      session: src,
+      targetId: id,
+      mode: 'create',
+      provenance: { origin: { variant: 'codex', sessionId: 'codex-src' } },
+    });
+    assert.equal(wr.ok, true, wr.error);
+
+    const db = new DatabaseSync(wr.path, { readOnly: true });
+    const rows = db.prepare('SELECT idx, step_type, metadata, step_payload FROM steps ORDER BY idx').all();
+    db.close();
+
+    const parsedAssistArgs = [];
+    const parsedMetaArgs = [];
+    for (const r of rows) {
+      const fsPb = pbDecode(Buffer.from(r.step_payload));
+      if (r.step_type === STEP_ASSISTANT) {
+        const f20 = pbDecode(fieldBuf(fsPb, 20));
+        for (const b of allBuf(f20, 7)) {
+          const tc = pbDecode(b);
+          const v = JSON.parse(fieldStr(tc, 3));
+          assert.ok(v && typeof v === 'object' && !Array.isArray(v), `assistant.f7 必须是对象: ${fieldStr(tc, 3)}`);
+          parsedAssistArgs.push({ id: fieldStr(tc, 1), args: v });
+        }
+      } else if (r.step_type === STEP_TOOL) {
+        const f4 = fieldBuf(pbDecode(Buffer.from(r.metadata)), 4);
+        const tc = pbDecode(f4);
+        const v = JSON.parse(fieldStr(tc, 3));
+        assert.ok(v && typeof v === 'object' && !Array.isArray(v), `meta.f4 必须是对象: ${fieldStr(tc, 3)}`);
+        parsedMetaArgs.push({ id: fieldStr(tc, 1), args: v });
+      }
+    }
+    assert.deepEqual(parsedAssistArgs, [
+      { id: 'call_str', args: { value: 'text(await tools.exec_command({cmd:"ls"}))' } },
+      { id: 'call_arr', args: { value: ['a', 'b'] } },
+      { id: 'call_null', args: { value: null } },
+      { id: 'call_wrapped', args: { value: 'pwd' } },
+    ]);
+    assert.deepEqual(parsedMetaArgs, [
+      { id: 'call_str', args: { value: 'text(await tools.exec_command({cmd:"ls"}))' } },
+      { id: 'call_arr', args: { value: ['a', 'b'] } },
+      { id: 'call_null', args: { value: null } },
+      { id: 'call_wrapped', args: { value: 'pwd' } },
+      { id: 'call_orphan', args: {} },
+    ]);
+
+    const back = antigravityReader.read(ctx, id);
+    assert.deepEqual(sessionCoreFingerprints(back), sessionCoreFingerprints(src));
+    assert.equal(verifyImported({ readSession: (_v, sid) => antigravityReader.read(ctx, sid), variant: 'antigravity', sessionId: id, expectSource: src }).ok, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('antigravity repair：无损修复 sidecar 导入库中的非对象 args_json，保留未知字段且不触碰原生库', () => {
+  const root = tmpRoot('ag-repair-args');
+  try {
+    const { conv, sum } = seedHub(root);
+    const ctx = ctxFor(root);
+    const importedId = '88888888-9999-4aaa-8bbb-cccccccccccc';
+    const nativeId = '99999999-aaaa-4bbb-8ccc-dddddddddddd';
+    const t0 = Date.parse('2026-12-15T02:00:00Z');
+
+    const seedBrokenDb = (dbPath, cid, withSidecar) => {
+      const s = makeSession({
+        id: 'c1', variant: 'codex', title: '修前标题', cwd: 'D:\\00-lk-agent',
+        createdAt: t0, updatedAt: t0 + 300,
+        turns: [{
+          index: 0, role: 'user', startedAt: t0,
+          items: [
+            messageItem('user', '执行', t0),
+            toolCallItem('c_str', 'exec', { k: 1 }, t0 + 100),
+            toolResultItem('c_str', 'exec', 'ok', 'ok', t0 + 200),
+          ],
+        }],
+      });
+      const wr = antigravityWriter.write(ctx, {
+        session: s, targetId: cid, mode: 'create',
+        ...(withSidecar ? { provenance: { origin: { variant: 'codex', sessionId: 'c1' } } } : {}),
+      });
+      assert.equal(wr.ok, true, wr.error);
+      const db = new DatabaseSync(dbPath);
+      const rows = db.prepare('SELECT idx, metadata, step_payload FROM steps ORDER BY idx').all();
+      // 手工注入旧版损坏形态（字符串 JSON + 未知字段 f158 / meta.f26）
+      const brokenTc = pbMsg(7, pbStr(1, 'c_str'), pbStr(2, 'exec'), pbStr(3, JSON.stringify('ls -la')));
+      const brokenF20 = patchProtoFields(fieldBuf(pbDecode(Buffer.from(rows[1].step_payload)), 20), { 7: [brokenTc] });
+      const brokenPayload = patchProtoFields(Buffer.from(rows[1].step_payload), { 20: pbBytes(20, brokenF20), 158: pbStr(158, 'keep-unknown-field') });
+
+      const brokenF4 = pbMsg(4, pbStr(1, 'c_str'), pbStr(2, 'exec'), pbStr(3, 'null'));
+      const brokenMeta = patchProtoFields(Buffer.from(rows[2].metadata), { 4: brokenF4, 26: pbStr(26, 'keep-meta-field') });
+      const brokenT2Payload = patchProtoFields(Buffer.from(rows[2].step_payload), { 5: pbBytes(5, brokenMeta) });
+
+      db.prepare('UPDATE steps SET step_payload = ? WHERE idx = 1').run(brokenPayload);
+      db.prepare('UPDATE steps SET metadata = ?, step_payload = ? WHERE idx = 2').run(brokenMeta, brokenT2Payload);
+      db.close();
+    };
+
+    const importedDb = path.join(conv, `${importedId}.db`);
+    const nativeDb = path.join(conv, `${nativeId}.db`);
+    seedBrokenDb(importedDb, importedId, true);
+    seedBrokenDb(nativeDb, nativeId, false);
+
+    const nativeBefore = fs.readFileSync(nativeDb);
+    const rep = antigravityWriter.repair(ctx);
+    assert.equal(rep.ok, true, rep.error);
+    assert.equal(rep.repaired, 1);
+    assert.ok(rep.warnings.some((w) => w.includes(`tool-args-repaired: ${importedId}`)));
+
+    // 原生库不得被改动
+    assert.equal(Buffer.compare(fs.readFileSync(nativeDb), nativeBefore), 0);
+
+    // 导入库修复后 assistant.f7 / metadata.f4 / step_payload.f5 均为对象且保留未知字段
+    const rdb = new DatabaseSync(importedDb, { readOnly: true });
+    const rows = rdb.prepare('SELECT idx, metadata, step_payload FROM steps ORDER BY idx').all();
+    rdb.close();
+    const s1 = pbDecode(Buffer.from(rows[1].step_payload));
+    assert.equal(fieldStr(s1, 158), 'keep-unknown-field');
+    const a7 = pbDecode(fieldBuf(pbDecode(fieldBuf(s1, 20)), 7));
+    assert.deepEqual(JSON.parse(fieldStr(a7, 3)), { value: 'ls -la' });
+
+    const s2Meta = pbDecode(Buffer.from(rows[2].metadata));
+    assert.equal(fieldStr(s2Meta, 26), 'keep-meta-field');
+    assert.deepEqual(JSON.parse(fieldStr(pbDecode(fieldBuf(s2Meta, 4)), 3)), { value: 'ls -la' });
+    const s2PayloadMeta = pbDecode(fieldBuf(pbDecode(Buffer.from(rows[2].step_payload)), 5));
+    assert.deepEqual(JSON.parse(fieldStr(pbDecode(fieldBuf(s2PayloadMeta, 4)), 3)), { value: 'ls -la' });
+
+    // 二次 repair 幂等
+    const rep2 = antigravityWriter.repair(ctx);
+    assert.equal(rep2.ok, true);
+    assert.equal(rep2.repaired, 0);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

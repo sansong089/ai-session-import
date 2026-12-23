@@ -337,7 +337,8 @@ export const LOCATOR = {
   claude: { marker: { kind: 'children', any: [['projects']] }, probe: { parents: ['home', 'documents', 'localAppData', 'programFiles'], names: ['.claude'], maxDepth: 3 }, root: claudeRoot, skills: { base: 'root', rel: ['skills'] }, bucket: { shape: 'none' } },
   pi: { marker: { kind: 'children', any: [['agent', 'sessions']] }, probe: { parents: ['home', 'documents', 'localAppData', 'programFiles'], names: ['.pi'], maxDepth: 3 }, root: piRoot, skills: { base: 'root', rel: ['agent', 'skills'] }, bucket: { shape: 'none' } },
   // Hub 运行时数据根是 ~/.gemini/antigravity，而 Antigravity 2.0 全局用户技能在 ~/.gemini/config/skills
-  antigravity: { marker: { kind: 'children', any: [['conversations']] }, probe: { parents: ['home'], names: ['.gemini'], maxDepth: 3 }, root: (c) => rootOf(HOME(c, '.gemini', 'antigravity')), skills: { base: 'home', rel: ['.gemini', 'config', 'skills'] }, bucket: { shape: 'none' } },
+  // 非项目会话无独立目录桶，在桌面 Hub 库内以 project_id='outside-of-project' + workspace_uris='' 表示
+  antigravity: { marker: { kind: 'children', any: [['conversations']] }, probe: { parents: ['home'], names: ['.gemini'], maxDepth: 3 }, root: (c) => rootOf(HOME(c, '.gemini', 'antigravity')), skills: { base: 'home', rel: ['.gemini', 'config', 'skills'] }, bucket: { shape: 'shared', root: (c) => HOME(c, '.gemini', 'antigravity') } },
   codex: { marker: { kind: 'children', any: [['sessions'], ['archived_sessions']] }, probe: { parents: ['home', 'documents', 'localAppData', 'appData', 'programFiles'], names: ['.codex'], maxDepth: 3 }, root: codexRoot, skills: null, bucket: { shape: 'generated', knownFolder: 'Codex', root: (c) => p(documents(c), 'Codex') }, account: [{ base: 'root', rel: ['auth.json'], note: '当前登录的唯一来源' }] },
   codebuddy: { marker: { kind: 'children', any: [['projects']] }, probe: { parents: ['home', 'documents', 'localAppData', 'appData', 'programFiles'], names: ['.codebuddy'], maxDepth: 3 }, root: codebuddyRoot, skills: { base: 'root', rel: ['skills'] }, bucket: { shape: 'none' }, account: [{ base: 'root', rel: ['inspiration'], kind: 'dir', note: '按 uid 分目录' }] },
   'codebuddy-ide': { marker: { kind: 'descendant-named', name: 'history', maxDepth: 4 }, probe: { parents: ['localAppData', 'appData', 'programFiles'], names: ['CodeBuddyExtension'], maxDepth: 5 }, root: codebuddyExtensionDataRoot, skills: null, bucket: { shape: 'none' } },
@@ -894,6 +895,18 @@ const HOST_ENV_MARKERS = [
   { variant: () => 'cline', keys: ['CLINE_TASKS_DIRS'], sessionKeys: [] },
   { variant: () => 'kilo', keys: ['KILO_DB', 'KILO_DATA_DIR', 'KILO_TASKS_DIR'], sessionKeys: [] },
   { variant: () => 'cursor', keys: ['CURSOR_TRACE_ID', 'CURSOR_AGENT'], sessionKeys: [] },
+  {
+    variant: () => 'antigravity',
+    keys: [
+      'ANTIGRAVITY_AGENT',
+      'ANTIGRAVITY_APP_DATA_DIR',
+      'ANTIGRAVITY_AGENTAPI_EXE',
+      'ANTIGRAVITY_LS_ADDRESS',
+      'ANTIGRAVITY_CONVERSATION_ID',
+      'ANTIGRAVITY_TRAJECTORY_ID',
+    ],
+    sessionKeys: ['ANTIGRAVITY_CONVERSATION_ID', 'ANTIGRAVITY_ROOT_CONVERSATION_ID'],
+  },
 ];
 
 /**
@@ -929,6 +942,13 @@ const HOST_ENTRY_MARKERS = [
   // 这里只声明「去这个变体的 cache 里找它自己写的 pid 记录」，不再抄一遍 `.workbuddy`。
   { variant: 'workbuddy-cn', pidFile: true },
   { variant: 'workbuddy-intl', pidFile: true },
+  {
+    variant: 'antigravity',
+    exe: [
+      /[\\/]antigravity[\\/]Antigravity\.exe$/i,
+      /[\\/]antigravity[\\/]resources[\\/]bin[\\/]language_server(?:\.exe)?$/i,
+    ],
+  },
 ];
 
 const CHAIN_MAX_HOPS = 8;

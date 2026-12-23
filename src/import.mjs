@@ -743,22 +743,24 @@ function applySkipSelfHeal({ p, writer, ctx, summary, reason, freshIdx }) {
 
   const wantDir = p.placement?.directory;
   const curDir = summary?.cwd;
+  const alreadyInEmptyShared = p.target === 'antigravity' && p.placement?.source === 'bucket:shared' && !curDir && summary?.scope === 'none';
   let relocated = false;
 
   if (!summary?.provenance) {
-    if (wantDir && cmpPath(wantDir) !== cmpPath(curDir)) {
+    if (wantDir && !alreadyInEmptyShared && cmpPath(wantDir) !== cmpPath(curDir)) {
       warnings.push('relocate-foreign: 目标是宿主原生会话（无 session-sync 标记），未搬迁落点、未改索引');
     }
   } else {
-    if (wantDir && writer?.relocate && cmpPath(wantDir) !== cmpPath(curDir)) {
+    if (wantDir && writer?.relocate && !alreadyInEmptyShared && cmpPath(wantDir) !== cmpPath(curDir)) {
       try {
         const rr = writer.relocate(ctx, {
           targetId: p.targetId,
           directory: wantDir,
           scope: p.placement?.scope ?? null,
+          placementSource: p.placement?.source ?? null,
           account: p.placement?.account ?? null,
         });
-        relocated = Boolean(rr?.ok);
+        relocated = Boolean(rr?.ok && !rr?.unchanged);
         if (rr && rr.ok === false) warnings.push(`relocate-refused: ${rr.error}`);
         for (const w of rr?.warnings ?? []) warnings.push(w);
       } catch {
@@ -777,6 +779,7 @@ function applySkipSelfHeal({ p, writer, ctx, summary, reason, freshIdx }) {
           // 用落点目录而不是摘要里的 cwd：否则自愈会把索引行钉回旧的沙箱路径
           cwd: wantDir ?? summary?.cwd ?? '',
           scope: p.placement?.scope ?? null,
+          placementSource: p.placement?.source ?? null,
           model: summary?.model ?? null,
           createdAt: summary?.createdAt,
           updatedAt: summary?.updatedAt,
@@ -1064,8 +1067,10 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
       let place;
       let provenance;
       let placedSession;
+      let effectivePlacementSource = null;
       if (tAd?.skipHostGates) {
         place = { scope: sourceSession.scope ?? 'project', directory: sourceSession.cwd || null, source: 'bundle', account: null, warnings: [] };
+        effectivePlacementSource = place.source;
         provenance = buildProvenance(sourceSession, undefined, sourceSession.placed ?? null);
         placedSession = sourceSession;
       } else {
@@ -1094,8 +1099,13 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
         // 原生目标 append 不改落点（用目标现有 cwd/scope/account，那是用户自己的归属）；
         // 导入目标 append 保持既有语义：落点变化时按新落点搬迁 + 追加。
         placedSession = { ...sourceSession, cwd: place.directory, scope: place.scope };
+        effectivePlacementSource = place.source;
         if (appendToNative) {
           if (dstSession.cwd) placedSession.cwd = dstSession.cwd;
+          else if (p.target === 'antigravity' && dstSession.scope === 'none') {
+            placedSession.cwd = '';
+            effectivePlacementSource = 'bucket:shared';
+          }
           if (dstSession.scope) placedSession.scope = dstSession.scope;
           placedSession.account = dstSession.account ?? null;
         } else {
@@ -1117,7 +1127,8 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
           account: place.account ?? null,
           ide: opts.ide ?? null,
           provider: chosenProvider,
-          scope: place.scope,
+          scope: placedSession.scope ?? place.scope,
+          placementSource: effectivePlacementSource,
           title: action === 'fork' && !tAd?.isBundle ? tagTitle(sourceSession.title, provenance) : sourceSession.title,
         });
       } catch (err) {
@@ -1149,7 +1160,7 @@ export function executePlan(ctx, plan, { apply = false, force = false, lock = tr
         id: targetId,
         variant: p.target,
         title: sourceSession.title,
-        cwd: placedSession.cwd,
+        cwd: written.directory !== undefined ? written.directory : placedSession.cwd,
         scope: placedSession.scope ?? place.scope ?? null,
         createdAt: sourceSession.createdAt,
         updatedAt: sourceSession.updatedAt,

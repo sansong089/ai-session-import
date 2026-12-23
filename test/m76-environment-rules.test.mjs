@@ -29,7 +29,7 @@ const REPORT = auditSource();
 const DEBT = {};
 
 // 没有任何宿主指纹的变体：只能被判成 unknown（不是漏写用例）
-const NO_SIGNAL_DEBT = ['antigravity', 'codebuddy-ide', 'roo', 'doubao'];
+const NO_SIGNAL_DEBT = ['codebuddy-ide', 'roo', 'doubao'];
 
 // 规格模型判 ambiguous/unknown，而运行时硬给出一个变体的用例。这是 R1/R3 缺陷的可执行证据。
 // 已清空：workbuddy 版本号、qoder 自定义目录两处都不再产出变体 —— 一旦有人加回来，parity 用例立刻红。
@@ -56,6 +56,7 @@ const DETECTION_CASES = [
   { id: 'cline', env: { CLINE_TASKS_DIRS: 'C:/u/tasks' }, expect: { state: 'identified', variant: 'cline' }, evidence: '【源码】', why: 'CLINE_TASKS_DIRS 是我们认的钉住变量，能定 cline 产品' },
   { id: 'kilo', env: { KILO_DB: 'C:/u/.kilo/kilo.db' }, expect: { state: 'identified', variant: 'kilo' }, evidence: '【源码】', why: 'KILO_DB 是我们认的钉住变量，能定 kilo 产品' },
   { id: 'cursor', env: { CURSOR_AGENT: '1' }, expect: { state: 'identified', variant: 'cursor' }, evidence: '【源码】', why: 'CURSOR_AGENT 是 cursor 自己的进程变量，充分' },
+  { id: 'antigravity', env: { ANTIGRAVITY_AGENT: '1', ANTIGRAVITY_CONVERSATION_ID: '07e451ea-3b22-4b44-b7dc-2a5ba7138174' }, expect: { state: 'identified', variant: 'antigravity' }, evidence: '【真机】', why: 'ANTIGRAVITY_AGENT 与会话 ID 是 Antigravity 桌面 Hub 导出的进程变量，充分且带 sessionId' },
   { id: 'workbuddy-version-only', env: { WORKBUDDY_APP_VERSION: '5.9.3' }, expect: { state: 'ambiguous', dim: 'edition' }, evidence: '【真机】', why: '版本号是两个版本共有的产品级信号，不能判中英，只能报无法确定' },
   { id: 'codebuddy-dir-edition-unknown', env: { CODEBUDDY_CONFIG_DIR: 'D:/custom/tool' }, expect: { state: 'ambiguous', dim: 'edition' }, evidence: '【源码】', why: 'CODEBUDDY_CONFIG_DIR 由 CLI 与 WorkBuddy 两版共用，目录名不像任何一家时只能定到产品家族' },
   { id: 'qoder-custom-dir', env: { QODER_CONFIG_DIR: 'D:/custom/qoder' }, expect: { state: 'unknown' }, evidence: '【源码】', why: '目录名既不是 .qoder-cn 也不是 .qoder，没有任何正面证据，不许猜' },
@@ -227,14 +228,11 @@ test('正文每节都能指到矩阵：不允许只写存储事实而不给形�
 });
 
 test('写侧形态策略：默认取调用方 agent 的形态，判不出报 form-ambiguous，不写多份', () => {
-  const skill = readText('SKILL.md');
   const doc = readText('references/environment.md');
   const spec = readText('references/program-spec.md');
-  for (const [f, t] of [['SKILL.md', skill], ['references/environment.md', doc]]) {
-    assert.ok(/调用(本 skill 的|方) agent 的形态/.test(t), `${f} 缺「用户没明示时默认 = 调用方 agent 的形态」`);
-    assert.ok(t.includes('form-ambiguous'), `${f} 缺判不出时的终态，会退化成静默挑一份写`);
-    assert.ok(t.includes('不写多份'), `${f} 缺「不写多份」—— 多份会让幂等与跨链路去重失效`);
-  }
+  assert.ok(/调用(本 skill 的|方) agent 的形态/.test(doc), 'environment.md 缺「用户没明示时默认 = 调用方 agent 的形态」');
+  assert.ok(doc.includes('form-ambiguous'), 'environment.md 缺判不出时的终态，会退化成静默挑一份写');
+  assert.ok(doc.includes('不写多份'), 'environment.md 缺「不写多份」—— 多份会让幂等与跨链路去重失效');
   assert.ok(/§4\.1/.test(spec) && spec.includes('environment.md'), 'program-spec.md 必须指到 environment.md §4.1，不许另写一版策略');
 });
 
@@ -398,10 +396,8 @@ test('债表本身合法：规则号已定义、文件真实存在、理由够�
   }
 });
 
-test('规格文档必须被登记：SKILL.md 与 README 都指向 references/environment.md', () => {
-  for (const f of ['SKILL.md', 'README.md']) {
-    assert.ok(readText(f).includes('references/environment.md'), `${f} 没有登记环境判别规格，等于没人会读到它`);
-  }
+test('规格文档必须被登记：README 指向 references/environment.md', () => {
+  assert.ok(readText('README.md').includes('references/environment.md'), 'README 没有登记环境判别规格，等于没人会读到它');
 });
 
 test('无信号变体登记与指纹表一致：不许靠漏写用例蒙混', () => {

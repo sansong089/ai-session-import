@@ -12,10 +12,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { roleRoots } from '../roots.mjs';
+import { roleRoots, resolveRoot } from '../roots.mjs';
 import { ensureDir, isDir, isFile, uuidv7, cmpPath, nowMs } from '../util.mjs';
 import { tableExists } from '../readers/base.mjs';
-import { insertRowFiltered } from './base.mjs';
+import { insertRowFiltered, backupIfExists } from './base.mjs';
 import { makeTitleSyncer, readPbtxtField, upsertPbtxtField } from './title-slots.mjs';
 import { fitTitleFor, TITLE_MAX } from '../titles.mjs';
 import { writeSidecarProvenance } from '../provenance.mjs';
@@ -23,7 +23,7 @@ import { compactionInjectionKind, compactionSummaryText } from '../text.mjs';
 import {
   STEP_USER, STEP_ASSISTANT, STEP_TOOL, STEP_CHECKPOINT, decodeStepRow, encodeStep, encodeWorkspaceBlob, encodeSummaryProto,
   workspaceUriOf, uriToPath as agUriToPath, pbDecode as agPbDecode, fieldStr as agFieldStr, fieldBuf as agFieldBuf,
-  patchSummaryProtoTitle, patchSummaryProtoLocation, patchWorkspaceBlobLocation,
+  patchSummaryProtoTitle, patchSummaryProtoLocation, patchWorkspaceBlobLocation, toolCallArgsObject, repairStepToolCallArgs,
 } from '../readers/antigravity-proto.mjs';
 
 const CONV_TABLES = [
@@ -101,6 +101,7 @@ function turnSteps(turn, ids) {
     if (pending && (pending.content || pending.thinking || pending.toolCalls.length)) steps.push(pending);
     pending = null;
   };
+  const toolInputs = new Map();
   for (const it of turn?.items ?? []) {
     const ts = tsOf(it, ids.ts);
     if (it?.kind === 'reasoning') {
@@ -113,12 +114,14 @@ function turnSteps(turn, ids) {
       pending.content += (pending.content ? '\n\n' : '') + String(it.text ?? '');
     } else if (it?.kind === 'tool_call') {
       pending ??= { type: STEP_ASSISTANT, ts, content: '', thinking: '', toolCalls: [] };
-      let input = it.input;
-      if (input && typeof input === 'object' && Object.keys(input).length === 1 && Object.hasOwn(input, 'value')) input = input.value;
-      pending.toolCalls.push({ id: it.callId || `call_${uuidv7()}`, name: it.name || 'tool', input: input ?? null });
+      const callId = it.callId || `call_${uuidv7()}`;
+      const input = toolCallArgsObject(it.input);
+      if (it.callId) toolInputs.set(String(it.callId), input);
+      pending.toolCalls.push({ id: callId, name: it.name || 'tool', input });
     } else if (it?.kind === 'tool_result') {
       flush();
-      const tc = { id: it.callId || null, name: it.name || 'tool', input: null };
+      const input = it.callId && toolInputs.has(String(it.callId)) ? toolInputs.get(String(it.callId)) : {};
+      const tc = { id: it.callId || null, name: it.name || 'tool', input };
       steps.push({ type: STEP_TOOL, ts, toolCall: tc, toolOutput: outputTextOf(it) });
     }
   }
@@ -247,6 +250,45 @@ function projectIdFor(ctx, cwd, summariesFile) {
   return uuidv7();
 }
 
+const OUTSIDE_OF_PROJECT = 'outside-of-project';
+
+function isNonProjectTarget(ctx, dir, { cwd, scope = null, placementSource = null } = {}) {
+  if (placementSource === 'bucket:shared') return true;
+  const cleanCwd = String(cwd ?? '').trim();
+  if (!cleanCwd) return true;
+  if (scope === 'none' && placementSource !== 'flag:cwd') {
+    const hubRoot = dir ? path.dirname(dir) : '';
+    const bucketPath = resolveRoot('antigravity', ctx).bucketRoot?.path ?? '';
+    if ((hubRoot && cmpPath(cleanCwd) === cmpPath(hubRoot)) || (bucketPath && cmpPath(cleanCwd) === cmpPath(bucketPath))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function convBlobMatches(blobBuf, { nonProject, pctUri, projectId }) {
+  if (!blobBuf) return false;
+  const d = agPbDecode(Buffer.from(blobBuf));
+  const curPid = agFieldStr(d, 18);
+  if (curPid !== projectId) return false;
+  if (nonProject) return !agFieldBuf(d, 1) && !agFieldStr(d, 7);
+  return agFieldStr(d, 7) === pctUri;
+}
+
+function summaryLocationMatches(row, ftsMeta, { nonProject, uris, pctUri, projectId, label }) {
+  if (!row) return true;
+  if (String(row.workspace_uris ?? '') !== uris || String(row.project_id ?? '') !== projectId) return false;
+  if (row.raw_summary) {
+    const rs = agPbDecode(Buffer.from(row.raw_summary));
+    const f9 = agFieldBuf(rs, 9);
+    const f17 = agFieldBuf(rs, 17);
+    if (nonProject ? Boolean(f9) : !f9) return false;
+    if (!f17 || !convBlobMatches(f17, { nonProject, pctUri, projectId })) return false;
+  }
+  if (ftsMeta && (String(ftsMeta.workspace ?? '') !== label || String(ftsMeta.project ?? '') !== label)) return false;
+  return true;
+}
+
 export const antigravityWriter = {
   variant: 'antigravity',
   label: 'Antigravity',
@@ -271,7 +313,7 @@ export const antigravityWriter = {
     { kind: 'pbtxt-field', file: (c, id) => annotationFile(c, id), field: 'title', maxLen: TITLE_MAX.antigravity },
   ], 'antigravity'),
 
-  write(ctx, { session, targetId, mode = 'create', fromTurnIndex = 0, provenance, force = false } = {}) {
+  write(ctx, { session, targetId, mode = 'create', fromTurnIndex = 0, provenance, force = false, scope = null, placementSource = null } = {}) {
     const warnings = [];
     const id = safeId(targetId);
     if (!id) return { ok: false, error: 'invalid-target-id' };
@@ -288,11 +330,14 @@ export const antigravityWriter = {
     const updatedAt = Number(session.updatedAt) || createdAt;
     const title = fitTitleFor('antigravity', session.title).value || 'imported session';
     const cwd = String(session.cwd ?? '');
-    const directory = cwd || path.join(path.dirname(dir), 'antigravity-imports');
-    try {
-      ensureDir(directory);
-    } catch (err) {
-      warnings.push(`mkdir-failed: ${String(err?.message ?? err)}`);
+    const nonProject = isNonProjectTarget(ctx, dir, { cwd, scope: scope ?? session.scope ?? null, placementSource });
+    const directory = nonProject ? '' : cwd;
+    if (directory) {
+      try {
+        ensureDir(directory);
+      } catch (err) {
+        warnings.push(`mkdir-failed: ${String(err?.message ?? err)}`);
+      }
     }
     const baseTime = mode === 'append' ? updatedAt : createdAt;
     const ids = { ts: baseTime };
@@ -303,7 +348,8 @@ export const antigravityWriter = {
     if (!steps.length) return { ok: false, error: 'no-content', targetId: id };
 
     const userId = uuidv7();
-    const projectId = projectIdFor(ctx, directory, sums);
+    const projectId = nonProject ? OUTSIDE_OF_PROJECT : projectIdFor(ctx, directory, sums);
+    const uriList = nonProject ? [] : [workspaceUriOf(directory)];
     let trajectoryId = uuidv7();
 
     let db;
@@ -398,7 +444,7 @@ export const antigravityWriter = {
       }
 
       const blob = encodeWorkspaceBlob({
-        uris: [workspaceUriOf(directory)],
+        uris: uriList,
         cascadeId: id,
         projectId,
         userId,
@@ -433,7 +479,7 @@ export const antigravityWriter = {
       const preview = String(firstReal?.text ?? userItems[0]?.text ?? title)
         .replace(/\s+/g, ' ')
         .slice(0, 120);
-      const uris = JSON.stringify([workspaceUriOf(directory)]);
+      const uris = uriList.length ? JSON.stringify(uriList) : '';
       const prev = tableExists(sd, 'conversation_summaries')
         ? sd.prepare('SELECT title FROM conversation_summaries WHERE conversation_id = ?').get(id)
         : null;
@@ -468,7 +514,6 @@ export const antigravityWriter = {
           break;
         }
       }
-      const uriList = [workspaceUriOf(directory)];
       const rawSummary = encodeSummaryProto({
         title: displayTitle,
         stepCount: totalSteps,
@@ -563,7 +608,7 @@ export const antigravityWriter = {
     return { ok: true, targetId: id, path: file, lines: steps.length, mode, warnings, directory };
   },
 
-  ensureIndex(ctx, { targetId, title = '', cwd = '', createdAt, updatedAt } = {}) {
+  ensureIndex(ctx, { targetId, title = '', cwd = '', scope = null, placementSource = null, createdAt, updatedAt } = {}) {
     const id = safeId(targetId);
     const sums = summaryDb(ctx);
     if (!id || !isFile(sums)) return { ok: false, changed: false, warnings: [] };
@@ -573,7 +618,7 @@ export const antigravityWriter = {
     try {
       sd.exec('PRAGMA busy_timeout = 8000');
       sd.exec('BEGIN IMMEDIATE');
-      const r = healSummaryRow(ctx, sd, sums, id, { fallbackTitle: title, fallbackCwd: cwd, createdAt, updatedAt });
+      const r = healSummaryRow(ctx, sd, sums, id, { fallbackTitle: title, fallbackCwd: cwd, scope, placementSource, createdAt, updatedAt });
       changed = r.changed;
       warnings.push(...r.warnings);
       sd.exec('COMMIT');
@@ -586,17 +631,20 @@ export const antigravityWriter = {
     return { ok: true, changed, warnings };
   },
 
-  relocate(ctx, { targetId, directory }) {
+  relocate(ctx, { targetId, directory, scope = null, placementSource = null } = {}) {
     const id = safeId(targetId);
     const dir = hubDir(ctx);
     const sums = summaryDb(ctx);
-    if (!id || !directory || !dir) return { ok: false, warnings: ['antigravity-relocate-invalid'] };
-    const rawUri = `file:///${String(directory).replace(/\\/g, '/').replace(/^\/+/, '')}`;
-    const pctUri = workspaceUriOf(directory);
-    const uris = JSON.stringify([pctUri]);
-    const newProjectId = projectIdFor(ctx, directory, sums);
-    const label = workspaceLabelOf(directory);
+    const nonProject = isNonProjectTarget(ctx, dir, { cwd: directory, scope, placementSource });
+    if (!id || !dir || (!nonProject && !directory)) return { ok: false, warnings: ['antigravity-relocate-invalid'] };
+    const targetDir = nonProject ? '' : String(directory);
+    const rawUri = nonProject ? '' : `file:///${targetDir.replace(/\\/g, '/').replace(/^\/+/, '')}`;
+    const pctUri = nonProject ? '' : workspaceUriOf(targetDir);
+    const uris = nonProject ? '' : JSON.stringify([pctUri]);
+    const newProjectId = nonProject ? OUTSIDE_OF_PROJECT : projectIdFor(ctx, targetDir, sums);
+    const label = nonProject ? '' : workspaceLabelOf(targetDir);
     const warnings = [];
+    let anyChanged = false;
 
     const convFile = path.join(dir, `${id}.db`);
     if (isFile(convFile)) {
@@ -605,10 +653,15 @@ export const antigravityWriter = {
         cdb.exec('PRAGMA busy_timeout = 8000');
         if (tableExists(cdb, 'trajectory_metadata_blob')) {
           const cur = cdb.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").get();
-          const nextBlob = cur?.data
-            ? patchWorkspaceBlobLocation(cur.data, { rawUri, pctUri, projectId: newProjectId })
-            : encodeWorkspaceBlob({ uris: [pctUri], cascadeId: id, projectId: newProjectId });
-          if (nextBlob) cdb.prepare("INSERT OR REPLACE INTO trajectory_metadata_blob (id, data) VALUES ('main', ?)").run(nextBlob);
+          if (!convBlobMatches(cur?.data, { nonProject, pctUri, projectId: newProjectId })) {
+            const nextBlob = cur?.data
+              ? patchWorkspaceBlobLocation(cur.data, { rawUri, pctUri, projectId: newProjectId })
+              : encodeWorkspaceBlob({ uris: pctUri ? [pctUri] : [], cascadeId: id, projectId: newProjectId });
+            if (nextBlob) {
+              cdb.prepare("INSERT OR REPLACE INTO trajectory_metadata_blob (id, data) VALUES ('main', ?)").run(nextBlob);
+              anyChanged = true;
+            }
+          }
         }
       } finally {
         try { cdb.close(); } catch { /* ignore */ }
@@ -619,9 +672,15 @@ export const antigravityWriter = {
       const sd = new DatabaseSync(sums, { readBigInts: true });
       try {
         sd.exec('PRAGMA busy_timeout = 8000');
-        sd.exec('BEGIN IMMEDIATE');
-        if (tableExists(sd, 'conversation_summaries')) {
-          const row = sd.prepare('SELECT raw_summary FROM conversation_summaries WHERE conversation_id = ?').get(id);
+        const row = tableExists(sd, 'conversation_summaries')
+          ? sd.prepare('SELECT workspace_uris, project_id, raw_summary FROM conversation_summaries WHERE conversation_id = ?').get(id)
+          : null;
+        const ftsMeta = tableExists(sd, 'conversations_fts')
+          ? sd.prepare('SELECT workspace, project FROM conversations_fts WHERE conversation_id = ? AND chunk_index = -1').get(id)
+          : null;
+        const sumMatched = summaryLocationMatches(row, ftsMeta, { nonProject, uris, pctUri, projectId: newProjectId, label });
+        if (!sumMatched) {
+          sd.exec('BEGIN IMMEDIATE');
           if (row) {
             const nextRaw = row.raw_summary
               ? patchSummaryProtoLocation(row.raw_summary, { rawUri, pctUri, projectId: newProjectId })
@@ -634,12 +693,13 @@ export const antigravityWriter = {
                 .run(uris, newProjectId, id);
             }
           }
+          if (tableExists(sd, 'conversations_fts')) {
+            sd.prepare('UPDATE conversations_fts SET workspace = ?, project = ? WHERE conversation_id = ? AND chunk_index = -1')
+              .run(label, label, id);
+          }
+          sd.exec('COMMIT');
+          anyChanged = true;
         }
-        if (tableExists(sd, 'conversations_fts')) {
-          sd.prepare('UPDATE conversations_fts SET workspace = ?, project = ? WHERE conversation_id = ? AND chunk_index = -1')
-            .run(label, label, id);
-        }
-        sd.exec('COMMIT');
       } catch (err) {
         try { sd.exec('ROLLBACK'); } catch { /* ignore */ }
         return { ok: false, warnings: [`relocate-summary-failed: ${String(err?.message ?? err)}`] };
@@ -647,7 +707,7 @@ export const antigravityWriter = {
         try { sd.close(); } catch { /* ignore */ }
       }
     }
-    return { ok: true, projectId: newProjectId, directory, warnings };
+    return { ok: true, ...(anyChanged ? {} : { unchanged: true }), projectId: newProjectId, directory: targetDir, warnings };
   },
 
   repair(ctx) {
@@ -659,6 +719,21 @@ export const antigravityWriter = {
     let orphansRemoved = 0;
     const sidecars = fs.readdirSync(dir).filter((n) => n.endsWith('.db.session-sync.json'));
     if (!sidecars.length) return { ok: true, repaired: 0, orphansRemoved: 0, warnings };
+
+    const repairedIds = new Set();
+    for (const sc of sidecars) {
+      const id = safeId(sc.slice(0, -'.db.session-sync.json'.length));
+      if (!id) continue;
+      const convDb = path.join(dir, `${id}.db`);
+      if (!isFile(convDb)) continue;
+      try {
+        const sr = healConvToolArgs(ctx, convDb, id);
+        if (sr.changed) repairedIds.add(id);
+        warnings.push(...sr.warnings);
+      } catch (err) {
+        return { ok: false, error: `repair-failed: ${String(err?.message ?? err)}`, repaired, orphansRemoved, warnings };
+      }
+    }
 
     const sd = isFile(sums) ? new DatabaseSync(sums, { readBigInts: true }) : null;
     try {
@@ -682,11 +757,13 @@ export const antigravityWriter = {
           }
           continue;
         }
+        let summaryChanged = false;
         if (hasSum && rowExists) {
           const r = healSummaryRow(ctx, sd, sums, id, {});
-          if (r.changed) repaired += 1;
+          summaryChanged = r.changed;
           warnings.push(...r.warnings);
         }
+        if (summaryChanged || repairedIds.has(id)) repaired += 1;
       }
       if (sd) sd.exec('COMMIT');
     } catch (err) {
@@ -699,7 +776,44 @@ export const antigravityWriter = {
   },
 };
 
-function healSummaryRow(ctx, sd, sumsFile, id, { fallbackTitle = '', fallbackCwd = '', createdAt, updatedAt } = {}) {
+function healConvToolArgs(ctx, convDb, id) {
+  const warnings = [];
+  let rows;
+  const ro = new DatabaseSync(convDb, { readOnly: true });
+  try {
+    ro.exec('PRAGMA busy_timeout = 8000');
+    if (!tableExists(ro, 'steps')) return { changed: false, warnings };
+    rows = ro.prepare('SELECT idx, step_type, metadata, step_payload FROM steps ORDER BY idx').all();
+  } finally {
+    try { ro.close(); } catch { /* ignore */ }
+  }
+  const updates = repairStepToolCallArgs(rows);
+  if (!updates.length) return { changed: false, warnings };
+  const backup = backupIfExists(convDb, ctx, 'antigravity');
+  const rw = new DatabaseSync(convDb);
+  try {
+    rw.exec('PRAGMA busy_timeout = 8000');
+    rw.exec('BEGIN IMMEDIATE');
+    const updBoth = rw.prepare('UPDATE steps SET metadata = ?, step_payload = ? WHERE idx = ?');
+    const updMeta = rw.prepare('UPDATE steps SET metadata = ? WHERE idx = ?');
+    const updPayload = rw.prepare('UPDATE steps SET step_payload = ? WHERE idx = ?');
+    for (const u of updates) {
+      if (u.metadata !== undefined && u.step_payload !== undefined) updBoth.run(u.metadata, u.step_payload, u.idx);
+      else if (u.metadata !== undefined) updMeta.run(u.metadata, u.idx);
+      else if (u.step_payload !== undefined) updPayload.run(u.step_payload, u.idx);
+    }
+    rw.exec('COMMIT');
+    warnings.push(`tool-args-repaired: ${id} (${updates.length} steps${backup ? `, backup: ${backup}` : ''})`);
+    return { changed: true, warnings };
+  } catch (err) {
+    try { rw.exec('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
+  } finally {
+    try { rw.close(); } catch { /* ignore */ }
+  }
+}
+
+function healSummaryRow(ctx, sd, sumsFile, id, { fallbackTitle = '', fallbackCwd = '', scope = null, placementSource = null, createdAt, updatedAt } = {}) {
   const warnings = [];
   if (!tableExists(sd, 'conversation_summaries')) return { changed: false, warnings };
   const row = sd.prepare('SELECT * FROM conversation_summaries WHERE conversation_id = ?').get(id);
@@ -727,10 +841,13 @@ function healSummaryRow(ctx, sd, sumsFile, id, { fallbackTitle = '', fallbackCwd
 
   const firstUri = parseWorkspaceUris(row.workspace_uris)[0] ?? '';
   const dirFromUri = firstUri ? agUriToPath(firstUri) : '';
-  const dir = dirFromUri || String(fallbackCwd ?? '').trim();
+  const isNonProjectRow =
+    String(row.project_id ?? '').trim() === OUTSIDE_OF_PROJECT ||
+    (!dirFromUri && isNonProjectTarget(ctx, hubDir(ctx), { cwd: fallbackCwd, scope, placementSource }));
+  const dir = isNonProjectRow ? '' : (dirFromUri || String(fallbackCwd ?? '').trim());
   let projectId = String(row.project_id ?? '').trim();
-  if (!projectId && dir) {
-    projectId = projectIdFor(ctx, dir, sumsFile);
+  if (!projectId) {
+    projectId = isNonProjectRow || !dir ? OUTSIDE_OF_PROJECT : projectIdFor(ctx, dir, sumsFile);
     sd.prepare('UPDATE conversation_summaries SET project_id = ? WHERE conversation_id = ?').run(projectId, id);
     changed = true;
   }
@@ -772,7 +889,7 @@ function healSummaryRow(ctx, sd, sumsFile, id, { fallbackTitle = '', fallbackCwd
 
   if (tableExists(sd, 'conversations_fts')) {
     if (!ftsMeta && ftsChunk0) {
-      const label = workspaceLabelOf(dir || String(ftsChunk0.workspace ?? ''));
+      const label = isNonProjectRow ? '' : workspaceLabelOf(dir || String(ftsChunk0.workspace ?? ''));
       const totalSteps = Number(row.step_count) || Number(ftsChunk0.step_count) || 0;
       const modMs = Number(updatedAt) || Date.parse(String(row.last_modified_time ?? '').replace(' ', 'T')) || nowMs();
       const crtMs = Number(createdAt) || modMs;
@@ -782,7 +899,7 @@ function healSummaryRow(ctx, sd, sumsFile, id, { fallbackTitle = '', fallbackCwd
         createdAt: crtMs,
         updatedAt: modMs,
         displayTitle: displayTitle || String(ftsChunk0.title ?? ''),
-        directory: dir || label,
+        directory: isNonProjectRow ? '' : (dir || label),
         userBody: String(ftsChunk0.user_body ?? ''),
         agentBody: String(ftsChunk0.agent_body ?? ''),
       });

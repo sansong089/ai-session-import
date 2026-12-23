@@ -308,11 +308,12 @@ function buildEntries(parsed) {
 function summarize(parsed, { summary = null, historyEntry = null, file = '' } = {}) {
   let createdAt = 0;
   let updatedAt = 0;
-  let cwd = '';
+  let blobCwd = '';
   let preview = '';
   let fallbackPreview = '';
   let userMsgs = 0;
   let model = null;
+  let hasProto = false;
   for (const step of parsed.steps) {
     for (const o of step.blobs) {
       const ts = toMs(o.created_at);
@@ -320,13 +321,14 @@ function summarize(parsed, { summary = null, historyEntry = null, file = '' } = 
         if (!createdAt || ts < createdAt) createdAt = ts;
         if (ts > updatedAt) updatedAt = ts;
       }
-      if (!cwd) {
+      if (!blobCwd) {
         const c = o.Cwd ?? o.cwd;
-        if (typeof c === 'string' && c) cwd = c;
+        if (typeof c === 'string' && c) blobCwd = c;
       }
       if (typeof o.model === 'string' && !model) model = o.model;
     }
     const d = step.decoded;
+    if (d?.role === 'user' || d?.role === 'assistant' || d?.role === 'checkpoint') hasProto = true;
     if (d?.ts) {
       if (!createdAt || d.ts < createdAt) createdAt = d.ts;
       if (d.ts > updatedAt) updatedAt = d.ts;
@@ -356,13 +358,16 @@ function summarize(parsed, { summary = null, historyEntry = null, file = '' } = 
   if (userTime) createdAt = createdAt || userTime;
   if (!preview) preview = fallbackPreview || String(summary?.title || summary?.preview || '');
   if (!preview && historyEntry?.prompts?.length) preview = historyEntry.prompts[0].text;
-  if (!cwd) cwd = urisToPath(parsed.workspaceUris);
+  let cwd = urisToPath(parsed.workspaceUris);
   if (!cwd && summary?.workspace_uris) {
     try {
       cwd = urisToPath(JSON.parse(String(summary.workspace_uris)));
     } catch { /* ignore */ }
   }
   if (!cwd) cwd = historyEntry?.workspace ?? '';
+  // 新版 protobuf 会话以摘要库/metadata_blob 为工作区权威来源；仅老 JSON 内嵌形态且非 outside-of-project 时回退 step.blobs.cwd，
+  // 防止把工具参数或命令载荷里的 cwd 误判成非项目会话的工作区。
+  if (!cwd && !hasProto && String(summary?.project_id ?? '') !== 'outside-of-project') cwd = blobCwd;
   if (!userMsgs) userMsgs = Number(summary?.step_count) || historyEntry?.prompts?.length || 0;
   return { createdAt, updatedAt, cwd, preview, userMsgs, model };
 }
@@ -391,14 +396,17 @@ export const antigravityReader = {
         historyByDir.set(found.role, readHistory(path.dirname(conversationDirs(ctx).find((d) => d.role === found.role)?.path ?? found.file)));
       }
       const historyEntry = historyByDir.get(found.role).get(found.id);
-      const s = summarize(parsed, { summary: summaries.get(found.id), historyEntry, file: found.file });
+      const summary = summaries.get(found.id);
+      const s = summarize(parsed, { summary, historyEntry, file: found.file });
       const hasProto = parsed.steps.some((x) => x.decoded?.role === 'user' || x.decoded?.role === 'assistant' || x.decoded?.role === 'checkpoint');
+      const scope = !s.cwd && String(summary?.project_id ?? '') === 'outside-of-project' ? 'none' : undefined;
       out.push({
         id: found.id,
         variant: 'antigravity',
-        title: String(summaries.get(found.id)?.title || '').trim() || previewTitle(s.preview) || 'untitled',
+        title: String(summary?.title || '').trim() || previewTitle(s.preview) || 'untitled',
         preview: s.preview.replace(/\s+/g, ' ').slice(0, 120),
         cwd: s.cwd,
+        ...(scope ? { scope } : {}),
         createdAt: s.createdAt || fileMtime(found.file),
         updatedAt: s.updatedAt || fileMtime(found.file),
         turns: s.userMsgs,
@@ -432,11 +440,13 @@ export const antigravityReader = {
       turns.push({ index: 0, role: 'system', items: [noteItem('antigravity: 该会话的 steps 中未提取到可读正文（旧 .pb 为加密格式）')] });
     }
     const hasProto = parsed.steps.some((x) => x.decoded?.role === 'user' || x.decoded?.role === 'assistant' || x.decoded?.role === 'checkpoint');
+    const scope = !s.cwd && String(summary?.project_id ?? '') === 'outside-of-project' ? 'none' : undefined;
     const session = makeSession({
       id: String(id),
       variant: 'antigravity',
       title: String(summary?.title || '').trim() || deriveTitle(s.preview, turns),
       cwd: s.cwd,
+      ...(scope ? { scope } : {}),
       createdAt: s.createdAt || fileMtime(found.file),
       updatedAt: s.updatedAt || fileMtime(found.file),
       model: s.model,

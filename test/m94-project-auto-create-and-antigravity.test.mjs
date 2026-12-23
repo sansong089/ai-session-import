@@ -7,6 +7,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { makeCtx } from '../src/hosts.mjs';
 import { makeSession, messageItem } from '../src/ir.mjs';
+import { planImport, executePlan } from '../src/import.mjs';
 import { antigravityWriter } from '../src/writers/antigravity.mjs';
 import { antigravityReader } from '../src/readers/antigravity.mjs';
 import { encodeWorkspaceBlob, pbDecode, pbBytes, fieldStr, fieldBuf, patchProtoFields, patchSummaryProtoTitle } from '../src/readers/antigravity-proto.mjs';
@@ -364,6 +365,97 @@ test('freebuff：relocate 同步更新 run-state.json 与 recent-projects.json',
     assert.equal(rs.sessionState.fileContext.cwd, dirB);
     const rp = JSON.parse(fs.readFileSync(path.join(mc, 'recent-projects.json'), 'utf8'));
     assert.equal(rp[0].path, path.resolve(dirB));
+  } finally {
+    cleanupTmp(root);
+  }
+});
+
+test('antigravity：非项目会话原生落盘为 outside-of-project，读回与二次导入幂等且不吃步骤载荷中的 cwd', () => {
+  const root = tmpRoot('ag-outside');
+  try {
+    const { hub, conv, sum } = seedAntigravityHub(root);
+    const docsCodex = path.join(root, 'Documents', 'Codex', '2026-12-06', 'sess-none-1');
+    const codexSessions = path.join(root, '.codex', 'sessions', '2026', '12', '06');
+    fs.mkdirSync(docsCodex, { recursive: true });
+    fs.mkdirSync(codexSessions, { recursive: true });
+    const srcId = '648ad46b-e782-5265-8f34-5a43b6cf06ff';
+    const rollout = path.join(codexSessions, `rollout-2026-12-06T10-00-00-${srcId}.jsonl`);
+    fs.writeFileSync(rollout, [
+      JSON.stringify({ timestamp: '2026-12-06T10:00:00.000Z', type: 'session_meta', payload: { id: srcId, timestamp: '2026-12-06T10:00:00.000Z', cwd: docsCodex } }),
+      JSON.stringify({ timestamp: '2026-12-06T10:00:01.000Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '非项目设计请求' }] } }),
+      JSON.stringify({ timestamp: '2026-12-06T10:00:02.000Z', type: 'response_item', payload: { type: 'function_call', call_id: 'call_cwd', name: 'run_command', arguments: JSON.stringify({ cwd: 'D:\\unrelated\\tool-cwd' }) } }),
+      JSON.stringify({ timestamp: '2026-12-06T10:00:03.000Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_cwd', output: 'ok' } }),
+      JSON.stringify({ timestamp: '2026-12-06T10:00:04.000Z', type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '收到设计需求' }] } }),
+    ].join('\n') + '\n', 'utf8');
+
+    const ctx = makeCtx({ home: root, platform: 'win32', appData: path.join(root, 'AppData', 'Roaming'), documents: path.join(root, 'Documents'), env: {} });
+    const plan = planImport(ctx, { from: ['codex'], into: ['antigravity'], ids: [srcId] });
+    assert.equal(plan.pairs.length, 1);
+    assert.equal(plan.pairs[0].action, 'create');
+    assert.equal(plan.pairs[0].placement.scope, 'none');
+    assert.equal(plan.pairs[0].placement.source, 'bucket:shared');
+
+    const res = executePlan(ctx, plan, { apply: true, lock: false });
+    assert.equal(res.length, 1);
+    assert.equal(res[0].ok, true, JSON.stringify(res[0]));
+    assert.equal(res[0].verify.ok, true, JSON.stringify(res[0].verify));
+    assert.equal(fs.existsSync(path.join(hub, 'antigravity-imports')), false, '不得自造 antigravity-imports 目录');
+
+    const targetId = res[0].targetId;
+    const sdb = new DatabaseSync(sum, { readOnly: true });
+    const srow = sdb.prepare('SELECT project_id, workspace_uris, raw_summary FROM conversation_summaries WHERE conversation_id = ?').get(targetId);
+    const ftsMeta = sdb.prepare('SELECT workspace, project FROM conversations_fts WHERE conversation_id = ? AND chunk_index = -1').get(targetId);
+    sdb.close();
+    assert.equal(srow.project_id, 'outside-of-project');
+    assert.equal(srow.workspace_uris, '');
+    assert.equal(ftsMeta.workspace, '');
+    assert.equal(ftsMeta.project, '');
+
+    const rawSumFields = pbDecode(Buffer.from(srow.raw_summary));
+    assert.equal(fieldBuf(rawSumFields, 9), null, '非项目 raw_summary 不应包含 f9 workspaces');
+    const rawF17 = pbDecode(fieldBuf(rawSumFields, 17));
+    assert.equal(fieldBuf(rawF17, 1), null, '非项目 raw_summary.f17 不应包含 f1');
+    assert.equal(fieldStr(rawF17, 7), '', '非项目 raw_summary.f17 不应包含 f7');
+    assert.equal(fieldStr(rawF17, 18), 'outside-of-project');
+
+    const cdb = new DatabaseSync(path.join(conv, `${targetId}.db`), { readOnly: true });
+    const blob = pbDecode(cdb.prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main'").get().data);
+    cdb.close();
+    assert.equal(fieldBuf(blob, 1), null, '非项目 metadata_blob 不应包含 f1');
+    assert.equal(fieldStr(blob, 7), '', '非项目 metadata_blob 不应包含 f7');
+    assert.equal(fieldStr(blob, 18), 'outside-of-project');
+
+    // 读回不得被 tool_call 参数里的 cwd 误导成项目会话
+    const back = antigravityReader.read(ctx, targetId);
+    assert.equal(back.cwd, '');
+    assert.equal(back.scope, 'none');
+    const listed = antigravityReader.list(ctx, {}).find((x) => x.id === targetId);
+    assert.equal(listed.cwd, '');
+    assert.equal(listed.scope, 'none');
+
+    // 二次导入（幂等 skip）：不应触发虚假搬迁或报错
+    const plan2 = planImport(ctx, { from: ['codex'], into: ['antigravity'], ids: [srcId] });
+    assert.equal(plan2.pairs[0].action, 'skip');
+    const res2 = executePlan(ctx, plan2, { apply: true, lock: false });
+    assert.equal(res2[0].action, 'skip');
+    assert.equal(res2[0].relocated, undefined);
+    assert.equal((res2[0].warnings ?? []).length, 0, JSON.stringify(res2[0].warnings));
+
+    // 幂等再调 relocate 到非项目返回 unchanged，再切到真实项目 → 再切回非项目
+    const rSame = antigravityWriter.relocate(ctx, { targetId, directory: hub, scope: 'none', placementSource: 'bucket:shared' });
+    assert.equal(rSame.ok, true);
+    assert.equal(rSame.unchanged, true);
+
+    const rProj = antigravityWriter.relocate(ctx, { targetId, directory: 'D:\\work\\real-proj', scope: 'project' });
+    assert.equal(rProj.ok, true);
+    assert.notEqual(rProj.projectId, 'outside-of-project');
+    assert.equal(antigravityReader.read(ctx, targetId).cwd, 'D:\\work\\real-proj');
+
+    const rBack = antigravityWriter.relocate(ctx, { targetId, directory: '', scope: 'none', placementSource: 'bucket:shared' });
+    assert.equal(rBack.ok, true);
+    assert.equal(rBack.projectId, 'outside-of-project');
+    assert.equal(antigravityReader.read(ctx, targetId).cwd, '');
+    assert.equal(antigravityReader.read(ctx, targetId).scope, 'none');
   } finally {
     cleanupTmp(root);
   }

@@ -6,8 +6,8 @@
 //
 // 三种桶形态（逐家实测，见 references/落点表）：
 //   generated  每会话一个互不重叠的子目录（codex / workbuddy / minimax / mimo）
-//   shared     所有非项目会话共用一个固定目录（zcode / dsh / opencode）→ 搬迁只改归属字段，绝不 move 目录
-//   none       宿主结构上没有非项目落点（claude / codebuddy / codebuddy-ide / pi / cursor / antigravity / cline / kilo / roo / freebuff）
+//   shared     所有非项目会话共用一个固定目录或库内统一非项目形态（zcode / dsh / opencode / antigravity）→ 搬迁只改归属字段，绝不 move 目录
+//   none       宿主结构上没有非项目落点（claude / codebuddy / codebuddy-ide / pi / cursor / cline / kilo / roo / freebuff）
 //              → 按 D4：不兜底、不造目录，标 requires-cwd 让调用方补 --cwd
 import path from 'node:path';
 import { makeCtx, ALL_VARIANTS, locatorOf } from './hosts.mjs';
@@ -135,7 +135,7 @@ export const NON_PROJECT_BUCKET = {
   codebuddy: { kind: 'none' },
   'codebuddy-ide': { kind: 'none' },
   pi: { kind: 'none' },
-  antigravity: { kind: 'none' },
+  antigravity: { kind: 'shared', root: (c) => bucketOf('antigravity', c) },
   cursor: { kind: 'none' },
   cline: { kind: 'none' },
   kilo: { kind: 'none' },

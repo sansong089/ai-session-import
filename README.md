@@ -20,7 +20,7 @@ WorkBuddy / Qoder / 任意 agent 里畅快的薅这羊毛，会话进行到一�
 | --- | --- |
 | **额度用尽换工具** | **把旧工具的会话导进新工具，上下文完整接上；一个 agent 的免费额度用完，切到另一个 agent 接着继续** |
 | **跨机迁移 / 文件夹备份** | **导出会话到便携文件夹（`export --to`），再到另一台机器或另一个 agent 从文件夹无损导入（`import --from-dir`）** |
-| 换登账号 | 把某条会话从一个账号挪到另一个账号（`switch-account`） |
+| 切会话（当前 agent 内换账号） | 把某条会话在当前 agent 内从一个账号挪到另一个账号（`switch-account`）；跨 agent 换工具走导入 |
 
 ## 快速开始
 
@@ -114,13 +114,13 @@ node bin/ai-session-import.mjs import --from codex --since 7d --apply
 - **目标里多出一条原生会话**：标题、轮次、消息、工具调用按目标宿主的格式写入，在它的侧栏里就像自己生成的一样。
 - **按项目归位**：源会话属于哪个项目，导入后仍挂在同名项目下；侧栏里的所属项目取自目标宿主自己的项目名协议。
 
-## 换账号
+## 换账号（切会话）
 
-同一工具中换账号，比如：一个账号积分用完换另一个账号登录继续。
+「切会话」严格限定在**当前 agent 内不同账号之间**切换，比如：一个账号积分用完换另一个账号登录继续。跨 agent 换工具继续聊**不是切会话**，由 `import` 导入功能支持（skill 流程见 `SKILL.md` §1.1）。
 
 `switch-account` 只做**挂载变化**：把一条已存在的会话从 a 账号挂到 b 账号。两条硬口径：
 
-1. **一定是同一个 app 内部的事。** `--into` 只接受一个变体；CodeBuddy IDE 的 `--ide` 也不允许把会话挂到另一个 IDE 层（CodeBuddyIDE ↔ VSCode 是两个 app）。a app → b app 属于 `import` 的职责。
+1. **一定是当前 agent（同一个 app）内部的事。** `--into` 只接受一个变体且应指向当前 agent；CodeBuddy IDE 的 `--ide` 也不允许把会话挂到另一个 IDE 层（CodeBuddyIDE ↔ VSCode 是两个 app）。跨 agent 不支持切会话，a app → b app 属于 `import` 的职责。
 2. **只 move 不 copy，不改会话历史正文。** 账号是目录层的那家（CodeBuddy IDE）会**搬**会话目录，源侧必须清空，绝不留下第二份；目标账号已有同 id 时直接拒绝（`target-occupied`），不复制、不覆盖、不删任何一方。会话历史正文（CodeBuddy IDE 的 `index.json` + `messages/*`、Codex 的 rollout / `.jsonl.zst`）一个字节都不动，改的只是「这条挂在谁名下」的登记。
 
 可切的四家：CodeBuddy IDE、WorkBuddy（cn / intl）、Codex（仅处理本地会话；不支持云端会话，也不迁移侧栏快照、个人记忆或模型缓存等外围按账号状态）。
@@ -163,7 +163,7 @@ npm test
 
 测试覆盖 420 条用例，包含 18 个可写目标全矩阵回归（第 19 个可写目标 claude 的自导入单独覆盖），并对真实宿主存储做只读核对；真机脚本另有两支可复跑：`test/real-host/codebuddy.mjs`（用官方 CLI 的未登录加载提示做 oracle）与 `test/real-host/codebuddy-ide.mjs`（镜像真实扩展缓存跑真 `switch-account`，验证跨账号搬迁与补项目）。
 
-**功能性修改的硬规矩（改前必读规格）**：涉及存储的改动（reader / writer / roots / hosts / title-slots / identity / placement / accounts）动手前先读 [`references/agent-storage.md`](references/agent-storage.md) 对应变体的 V1–V9，落地后同步更新规格项与验证状态；本程序机制变更同步 [`references/program-spec.md`](references/program-spec.md)。无真机/源码证据的规格项只能标【待证】并登记清单，修改涉及待证项前先取证或经项目主人确认。`test/m74` 棘轮守护这些规则。
+**功能性修改的硬规矩（改前必读规格）**：涉及存储的改动（reader / writer / roots / hosts / title-slots / identity / placement / accounts）动手前先读 [`references/agent-storage.md`](references/agent-storage.md) 对应变体的 V1–V9，落地后同步更新规格项与验证状态；本程序机制变更同步 [`references/program-spec.md`](references/program-spec.md)。无真机/源码证据的规格项只能标【待证】并登记清单，修改涉及待证项前先取证或经项目主人确认。`test/m74` 棘轮守护这些规则。**完整开发规则见 [`AGENTS.md`](AGENTS.md)**；`SKILL.md` 只放模型执行流程。
 
 欢迎提交 Issue 与 Pull Request，尤其欢迎补充新的 agent 形态与真机样本。
 

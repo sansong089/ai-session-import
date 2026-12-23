@@ -437,6 +437,122 @@ export function uriToPath(uri) {
  * @param {Array<{id,name,input}>} [o.toolCalls]
  * @param {string} [o.toolOutput]
  */
+/** Antigravity 的 tool_call.args_json 必须可反序列化为 JSON 对象（Go map[string]interface{}） */
+export function toolCallArgsObject(input) {
+  if (input != null && typeof input === 'object' && !Array.isArray(input)) return input;
+  return { value: input ?? null };
+}
+
+function parseToolCallArgsValue(rawArgs) {
+  if (!rawArgs) return { isObject: false, value: null };
+  try {
+    const parsed = JSON.parse(rawArgs);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { isObject: true, value: parsed };
+    }
+    return { isObject: false, value: parsed };
+  } catch {
+    return { isObject: false, value: rawArgs };
+  }
+}
+
+function patchToolCallProto(tcBuf, fallbackNull = null, { skipMissingField3 = false } = {}) {
+  if (!tcBuf) return { buf: tcBuf, changed: false, id: '', obj: null };
+  const f = pbDecode(tcBuf);
+  const id = fieldStr(f, 1);
+  const hasF3 = f.some((x) => x.f === 3 && x.w === 2);
+  if (skipMissingField3 && !hasF3) return { buf: tcBuf, changed: false, id, obj: null };
+  const rawArgs = fieldStr(f, 3);
+  const { isObject, value } = parseToolCallArgsValue(rawArgs);
+  if (isObject) return { buf: tcBuf, changed: false, id, obj: value };
+  const obj = value == null && fallbackNull ? fallbackNull : toolCallArgsObject(value);
+  return { buf: patchProtoFields(tcBuf, { 3: pbStr(3, JSON.stringify(obj)) }), changed: true, id, obj };
+}
+
+/**
+ * 无损修复 steps 行里非 JSON 对象的 tool_call.args_json（保留全部未知 protobuf 字段）。
+ * 返回需要写回的行补丁数组。
+ */
+export function repairStepToolCallArgs(rows) {
+  const updates = [];
+  const toolArgsById = new Map();
+  for (const row of rows ?? []) {
+    const origMeta = toBuf(row.metadata);
+    const origPayload = toBuf(row.step_payload);
+    if (!origPayload && !origMeta) continue;
+    const fs = origPayload ? pbDecode(origPayload) : [];
+    const type = fieldNum(fs, 1) ?? Number(row.step_type) ?? 0;
+
+    let nextMeta = origMeta;
+    let nextPayload = origPayload;
+    let metaChanged = false;
+    let payloadChanged = false;
+
+    if (type === STEP_ASSISTANT && origPayload) {
+      const f20Buf = fieldBuf(fs, 20);
+      if (f20Buf) {
+        const f20 = pbDecode(f20Buf);
+        const tcBufs = allBuf(f20, 7);
+        let f20Changed = false;
+        const nextTcParts = [];
+        for (const tcBuf of tcBufs) {
+          const r = patchToolCallProto(tcBuf);
+          if (r.id && r.obj) toolArgsById.set(r.id, r.obj);
+          if (r.changed) f20Changed = true;
+          nextTcParts.push(pbBytes(7, r.buf));
+        }
+        if (f20Changed) {
+          const nextF20 = patchProtoFields(f20Buf, { 7: nextTcParts });
+          nextPayload = patchProtoFields(nextPayload, { 20: pbBytes(20, nextF20) });
+          payloadChanged = true;
+        }
+      }
+    } else if (type === STEP_TOOL || type === STEP_TOOL_LEGACY) {
+      const patchMeta = (mbuf) => {
+        if (!mbuf) return { buf: mbuf, changed: false };
+        const f4 = fieldBuf(pbDecode(mbuf), 4);
+        if (!f4) return { buf: mbuf, changed: false };
+        const id = fieldStr(pbDecode(f4), 1);
+        const fallback = (id && toolArgsById.get(id)) || {};
+        const r = patchToolCallProto(f4, fallback, { skipMissingField3: true });
+        if (!r.changed) return { buf: mbuf, changed: false };
+        return { buf: patchProtoFields(mbuf, { 4: pbBytes(4, r.buf) }), changed: true };
+      };
+      const rm = patchMeta(origMeta);
+      if (rm.changed) {
+        nextMeta = rm.buf;
+        metaChanged = true;
+      }
+      if (origPayload) {
+        const pMeta = fieldBuf(fs, 5);
+        const rp = patchMeta(pMeta);
+        const ops = {};
+        if (rp.changed) ops[5] = pbBytes(5, rp.buf);
+        for (const fnum of [21, 4]) {
+          const fb = fieldBuf(fs, fnum);
+          if (!fb) continue;
+          const id = fieldStr(pbDecode(fb), 1);
+          const r = patchToolCallProto(fb, (id && toolArgsById.get(id)) || {}, { skipMissingField3: true });
+          if (r.changed) ops[fnum] = pbBytes(fnum, r.buf);
+        }
+        if (Object.keys(ops).length > 0) {
+          nextPayload = patchProtoFields(nextPayload, ops);
+          payloadChanged = true;
+        }
+      }
+    }
+
+    if (metaChanged || payloadChanged) {
+      updates.push({
+        idx: Number(row.idx),
+        ...(metaChanged ? { metadata: nextMeta } : {}),
+        ...(payloadChanged ? { step_payload: nextPayload } : {}),
+      });
+    }
+  }
+  return updates;
+}
+
 export function encodeStep(o) {
   const ts = Number(o.ts) || Date.now();
   const srcInfo = [pbStr(1, o.trajectoryId || '')];
@@ -451,7 +567,8 @@ export function encodeStep(o) {
   ];
   if (o.type === STEP_TOOL && o.toolCall) {
     const tc = o.toolCall;
-    metaParts.push(pbMsg(4, pbStr(1, tc.id || ''), pbStr(2, tc.name || 'tool'), pbStr(3, JSON.stringify(tc.input ?? null))));
+    const input = tc.input == null ? {} : toolCallArgsObject(tc.input);
+    metaParts.push(pbMsg(4, pbStr(1, tc.id || ''), pbStr(2, tc.name || 'tool'), pbStr(3, JSON.stringify(input))));
   }
   const metadata = Buffer.concat(metaParts);
   const parts = [pbVar(1, o.type), pbVar(4, STEP_STATUS_DONE), pbBytes(5, metadata)];
@@ -464,12 +581,12 @@ export function encodeStep(o) {
     if (o.content) a.push(pbStr(1, String(o.content)));
     if (o.thinking) a.push(pbStr(3, String(o.thinking)));
     for (const tc of o.toolCalls ?? []) {
-      a.push(pbMsg(7, pbStr(1, tc.id || ''), pbStr(2, tc.name || 'tool'), pbStr(3, JSON.stringify(tc.input ?? null))));
+      a.push(pbMsg(7, pbStr(1, tc.id || ''), pbStr(2, tc.name || 'tool'), pbStr(3, JSON.stringify(toolCallArgsObject(tc.input)))));
     }
     parts.push(pbMsg(20, ...a));
   } else if (o.type === STEP_TOOL) {
     const genParts = [];
-    const input = o.toolCall?.input;
+    const input = o.toolCall?.input == null ? null : toolCallArgsObject(o.toolCall.input);
     if (input && typeof input === 'object' && !Array.isArray(input)) {
       for (const [k, v] of Object.entries(input)) {
         if (v == null) continue;
@@ -500,8 +617,9 @@ export function encodeWorkspaceBlob({ uris = [], cascadeId = '', projectId = '',
   const list = (uris || []).filter(Boolean);
   const primary = list[0] || '';
   const folderUri = rawWorkspaceUri(primary);
-  const wmsg = pbMsg(1, pbStr(1, folderUri), pbStr(2, folderUri));
-  const parts = [wmsg, pbMsg(2, pbTimestamp(ts))];
+  const parts = [];
+  if (folderUri) parts.push(pbMsg(1, pbStr(1, folderUri), pbStr(2, folderUri)));
+  parts.push(pbMsg(2, pbTimestamp(ts)));
   if (userId) parts.push(pbStr(3, userId));
   if (cascadeId) parts.push(pbStr(6, cascadeId));
   if (primary) parts.push(pbStr(7, primary));
