@@ -24,6 +24,12 @@ WorkBuddy / Qoder / 任意 agent 里畅快的薅这羊毛，会话进行到一�
 
 ## 快速开始
 
+**让 agent 安装本技能**（复制下面这句发给任意 coding agent）：
+
+```
+请帮我安装这个 skill：https://github.com/sansong089/ai-session-import
+```
+
 运行环境：Node.js 22.22 及以上，零外部依赖。
 
 ```bash
